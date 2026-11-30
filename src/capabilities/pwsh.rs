@@ -93,6 +93,8 @@ pub async fn run_pwsh_echo(
     command.creation_flags(CREATE_NO_WINDOW);
 
     let mut child = command.spawn().map_err(spawn_failed)?;
+    #[cfg(windows)]
+    let tree = super::pwsh_job::ProcessTree::contain(&child);
     let (Some(mut stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
@@ -121,6 +123,10 @@ pub async fn run_pwsh_echo(
             ));
         }
     };
+    #[cfg(windows)]
+    if let Some(tree) = tree {
+        tree.release();
+    }
     let status = status.map_err(spawn_failed)?;
     let (stdout, stdout_truncated) = out.map_err(spawn_failed)?;
     let (stderr, stderr_truncated) = err.map_err(spawn_failed)?;
@@ -496,6 +502,39 @@ mod tests {
             String::from_utf8(res.stderr).unwrap().trim(),
             format!("{russian} {german}")
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancelling_stops_the_processes_the_script_started() {
+        use super::super::pwsh_job::testing::{exits_within, watch};
+        let script = "$info = New-Object System.Diagnostics.ProcessStartInfo 'ping.exe', '-n 120 127.0.0.1'\n$info.UseShellExecute = $false\n$info.CreateNoWindow = $true\n$info.RedirectStandardOutput = $true\n$child = [System.Diagnostics.Process]::Start($info)\nWrite-Output \"child=$($child.Id)\"\nStart-Sleep 120\n";
+        let (found, mut children) = tokio::sync::mpsc::unbounded_channel();
+        let progress: Progress = std::sync::Arc::new(move |line: String| {
+            if let Some(pid) = line
+                .trim()
+                .strip_prefix("child=")
+                .and_then(|pid| pid.parse::<u32>().ok())
+            {
+                let _ = found.send(pid);
+            }
+        });
+        let cancel = CancellationToken::new();
+        let running = {
+            let cancel = cancel.clone();
+            tokio::spawn(
+                async move { run_pwsh_echo(&cancel, script, Some(progress), Echo::Both).await },
+            )
+        };
+        let pid = tokio::time::timeout(SLOT_AND_STARTUP, children.recv())
+            .await
+            .expect("the script started its child within 2 minutes")
+            .expect("the script reported its child");
+        let child = watch(pid);
+        cancel.cancel();
+        let failed = running.await.unwrap().unwrap_err();
+        assert_eq!(failed.1.message, "powershell exited -1: cancelled");
+        assert!(exits_within(child, std::time::Duration::from_secs(30)).await);
     }
 
     #[tokio::test]

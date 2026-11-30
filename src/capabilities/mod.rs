@@ -31,6 +31,8 @@ pub mod print;
 pub mod proc;
 pub mod ps;
 pub mod pwsh;
+#[cfg(windows)]
+mod pwsh_job;
 pub mod pwsh_out;
 pub mod reg;
 pub mod screenshot;
