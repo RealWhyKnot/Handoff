@@ -24,7 +24,13 @@ pub fn register(r: &mut Router) {
     }
 }
 
-fn take_slot(now: Instant) -> Result<(), HandlerError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Check,
+    Take,
+}
+
+fn claim_slot(now: Instant, slot: Slot) -> Result<(), HandlerError> {
     let mut history = HISTORY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -34,7 +40,9 @@ fn take_slot(now: Instant) -> Result<(), HandlerError> {
             "ps.exec: rate limit reached ({LIMIT} in last 1m0s)"
         )));
     }
-    history.push(now);
+    if slot == Slot::Take {
+        history.push(now);
+    }
     drop(history);
     Ok(())
 }
@@ -77,8 +85,9 @@ pub fn consent_summary(script: &str) -> String {
 
 async fn ps_exec(ctx: Ctx, args: Args) -> CapResult {
     let script = exec_script(&args)?;
+    claim_slot(Instant::now(), Slot::Check)?;
     require_risk_consent_showing(&ctx, "ps.exec", &consent_summary(&script), Some(&script)).await?;
-    take_slot(Instant::now())?;
+    claim_slot(Instant::now(), Slot::Take)?;
     match run_pwsh_echo(&ctx.cancel, &script, ctx.progress.clone(), Echo::Both).await {
         Ok(res) => {
             let mut out = json!({
@@ -297,10 +306,35 @@ mod tests {
         reset_history();
         let now = Instant::now();
         for _ in 0..LIMIT {
-            take_slot(now).unwrap();
+            claim_slot(now, Slot::Check).unwrap();
+            claim_slot(now, Slot::Take).unwrap();
         }
-        let err = take_slot(now).unwrap_err();
+        let err = claim_slot(now, Slot::Take).unwrap_err();
         assert_eq!(err.message, "ps.exec: rate limit reached (10 in last 1m0s)");
+        reset_history();
+    }
+
+    fn history_len() -> usize {
+        HISTORY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[tokio::test]
+    async fn a_full_minute_refuses_before_asking() {
+        let (prompt, calls) = counting_prompt(true);
+        let _guard = SessionGuard::with_prompt(prompt);
+        reset_history();
+        for _ in 0..LIMIT {
+            claim_slot(Instant::now(), Slot::Take).unwrap();
+        }
+        let err = ps_exec(Ctx::default(), args(json!({"script": "Write-Output ok"})))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, "ps.exec: rate limit reached (10 in last 1m0s)");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(history_len(), LIMIT);
         reset_history();
     }
 
@@ -318,6 +352,7 @@ mod tests {
         assert_eq!(res["exit_code"], json!(0));
         assert!(res["stdout"].as_str().unwrap().contains("ok"));
         assert_eq!(res["stderr"], json!(""));
+        assert_eq!(history_len(), 1);
     }
 
     #[tokio::test]
