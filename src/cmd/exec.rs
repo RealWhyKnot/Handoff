@@ -160,6 +160,7 @@ mod tests {
     use super::*;
     use crate::capabilities::consent::testing::SessionGuard;
     use crate::cmd::exec_describe::local_specs;
+    use crate::cmd::exec_render::argument_warnings;
     use serde_json::json;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -475,6 +476,55 @@ mod tests {
                 "elapsed_ms": null,
                 "detail": {"a": 1}
             })
+        );
+    }
+
+    #[test]
+    fn reshape_result_keeps_ignored_and_clamped_arguments() {
+        let inner = json!({
+            "ok": true,
+            "result": "pong",
+            "elapsed_ms": 12,
+            "ignored": ["size"],
+            "clamped": [{"param": "count", "from": 500, "to": 100}]
+        });
+        let out = reshape_result(inner.as_object().unwrap(), "net.ping", "c1");
+        let out: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(out["ignored"], json!(["size"]));
+        assert_eq!(
+            out["clamped"],
+            json!([{"param": "count", "from": 500, "to": 100}])
+        );
+    }
+
+    #[test]
+    fn ignored_and_clamped_arguments_are_warned_about() {
+        let reply = |extra: Value| {
+            let mut reply = json!({"kind": "net.ping", "ok": true});
+            reply
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            reply.as_object().unwrap().clone()
+        };
+        assert_eq!(argument_warnings(&reply(json!({}))), Vec::<String>::new());
+        assert_eq!(
+            argument_warnings(&reply(json!({
+                "ignored": ["size", "ttl"],
+                "clamped": [
+                    {"param": "count", "from": 500, "to": 100},
+                    {"param": "timeout_ms", "from": 1, "to": 100}
+                ]
+            }))),
+            [
+                "ignored: size, ttl (net.ping doesn't take these arguments)",
+                "clamped: count from 500 to 100 (outside the allowed range)",
+                "clamped: timeout_ms from 1 to 100 (outside the allowed range)",
+            ]
+        );
+        assert_eq!(
+            argument_warnings(&reply(json!({"ignored": ["size"]}))),
+            ["ignored: size (net.ping doesn't take this argument)"]
         );
     }
 

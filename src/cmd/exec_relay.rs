@@ -212,8 +212,10 @@ pub fn reshape_result(inner: &Map<String, Value>, kind: &str, command_id: &str) 
     out.insert("result".into(), field("result"));
     out.insert("error".into(), field("error"));
     out.insert("elapsed_ms".into(), field("elapsed_ms"));
-    if let Some(detail) = inner.get("detail") {
-        out.insert("detail".into(), detail.clone());
+    for key in ["detail", "clamped", "ignored"] {
+        if let Some(value) = inner.get(key) {
+            out.insert(key.into(), value.clone());
+        }
     }
     serde_json::to_vec(&Value::Object(out))
         .unwrap_or_else(|_| br#"{"ok":false,"error":"could not read the relay's result"}"#.to_vec())

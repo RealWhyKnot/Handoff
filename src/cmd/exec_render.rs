@@ -1,5 +1,6 @@
 use super::exec::Reply;
 use crate::console::{self, plain_error};
+use crate::dispatch::Clamp;
 use crate::util;
 use serde_json::Value;
 
@@ -12,7 +13,46 @@ pub(super) fn reply_field(reply: &Reply, key: &str) -> String {
     }
 }
 
+pub(super) fn argument_warnings(reply: &Reply) -> Vec<String> {
+    let kind = match reply.get("kind").and_then(Value::as_str) {
+        Some(kind) if !kind.is_empty() => kind,
+        _ => "the command",
+    };
+    let mut warnings = Vec::new();
+    if let Some(Value::Array(ignored)) = reply.get("ignored") {
+        let names: Vec<String> = ignored
+            .iter()
+            .map(cell)
+            .filter(|name| !name.is_empty())
+            .collect();
+        match names.as_slice() {
+            [] => {}
+            [name] => warnings.push(format!(
+                "ignored: {name} ({kind} doesn't take this argument)"
+            )),
+            _ => warnings.push(format!(
+                "ignored: {} ({kind} doesn't take these arguments)",
+                names.join(", ")
+            )),
+        }
+    }
+    if let Some(Value::Array(clamped)) = reply.get("clamped") {
+        for clamp in clamped {
+            if let Ok(clamp) = serde_json::from_value::<Clamp>(clamp.clone()) {
+                warnings.push(format!(
+                    "clamped: {} from {} to {} (outside the allowed range)",
+                    clamp.param, clamp.from, clamp.to
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 pub(super) fn print_exec_result(reply: &Reply, ok: bool) {
+    for warning in argument_warnings(reply) {
+        crate::errln!("{warning}");
+    }
     if !ok {
         crate::errln!(
             "command failed: {}",
