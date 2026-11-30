@@ -3,11 +3,13 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
+use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::flags::{Def, FlagError, parse_options};
 use super::version::{compare_versions, parse_version};
+use crate::console::human_duration;
 use crate::util;
 
 const UPDATE_FLAGS: [Def; 4] = [
@@ -96,10 +98,16 @@ pub fn sweep_stale_update() {
     let _ = std::fs::remove_file(old);
 }
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_IDLE: Duration = Duration::from_secs(30);
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
+const NO_CHECKSUM: &str = "the update manifest has no sha256 checksum, so Handoff won't install a download it can't verify";
+
 fn client() -> Result<reqwest::Client, String> {
     util::install_crypto_provider();
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_IDLE)
         .build()
         .map_err(|e| format!("build the HTTP client: {e}"))
 }
@@ -107,6 +115,7 @@ fn client() -> Result<reqwest::Client, String> {
 pub async fn fetch_manifest(url: &str) -> Result<VersionManifest, String> {
     let resp = client()?
         .get(url)
+        .timeout(MANIFEST_TIMEOUT)
         .send()
         .await
         .map_err(|e| format!("fetch the update manifest: {e}"))?;
@@ -126,7 +135,11 @@ pub async fn fetch_manifest(url: &str) -> Result<VersionManifest, String> {
 }
 
 pub async fn download_verified(url: &str, sha256_hex: &str, dst: &Path) -> Result<(), String> {
-    let mut resp = client()?
+    let expected = sha256_hex.trim();
+    if expected.is_empty() {
+        return Err(NO_CHECKSUM.to_string());
+    }
+    let resp = client()?
         .get(url)
         .send()
         .await
@@ -134,20 +147,50 @@ pub async fn download_verified(url: &str, sha256_hex: &str, dst: &Path) -> Resul
     if resp.status().as_u16() != 200 {
         return Err(resp.status().as_u16().to_string());
     }
+    let body = futures_util::stream::unfold(resp, |mut resp| async move {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => Some((Ok(chunk), resp)),
+            Ok(None) => None,
+            Err(err) => Some((Err(err), resp)),
+        }
+    });
+    save_verified(body, expected, dst, READ_IDLE).await
+}
 
+async fn save_verified<S, C, E>(
+    body: S,
+    expected: &str,
+    dst: &Path,
+    idle: Duration,
+) -> Result<(), String>
+where
+    S: Stream<Item = Result<C, E>>,
+    C: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let mut body = std::pin::pin!(body);
     let mut file =
         std::fs::File::create(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("download the update: {e}"))?
-    {
-        file.write_all(&chunk)
+    loop {
+        let next = tokio::time::timeout(idle, body.next())
+            .await
+            .map_err(|_elapsed| {
+                format!(
+                    "download the update: no data for {}, giving up",
+                    human_duration(idle)
+                )
+            })?;
+        let Some(chunk) = next else {
+            break;
+        };
+        let chunk = chunk.map_err(|e| format!("download the update: {e}"))?;
+        let bytes = chunk.as_ref();
+        file.write_all(bytes)
             .map_err(|e| format!("write {}: {e}", dst.display()))?;
-        hasher.update(&chunk);
-        written += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        hasher.update(bytes);
+        written += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     }
     file.flush()
         .map_err(|e| format!("write {}: {e}", dst.display()))?;
@@ -156,13 +199,9 @@ pub async fn download_verified(url: &str, sha256_hex: &str, dst: &Path) -> Resul
     if written == 0 {
         return Err("empty body".to_string());
     }
-    if !sha256_hex.is_empty() {
-        let got = hex(&hasher.finalize());
-        if !got.eq_ignore_ascii_case(sha256_hex) {
-            return Err(format!(
-                "sha256 mismatch (got {got}, expected {sha256_hex})"
-            ));
-        }
+    let got = hex(&hasher.finalize());
+    if !got.eq_ignore_ascii_case(expected) {
+        return Err(format!("sha256 mismatch (got {got}, expected {expected})"));
     }
     Ok(())
 }
@@ -245,6 +284,10 @@ async fn run_update(relay: &str, flags: UpdateFlags) -> i32 {
         crate::outln!("(check-only; not downloading)");
         return 0;
     }
+    if man.sha256.trim().is_empty() {
+        crate::errln!("not updating: {NO_CHECKSUM}");
+        return 1;
+    }
 
     let exe_path = match std::env::current_exe() {
         Ok(p) => p,
@@ -288,6 +331,9 @@ async fn run_update(relay: &str, flags: UpdateFlags) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::stream;
+    use std::convert::Infallible;
+    use tokio::sync::mpsc;
 
     #[test]
     fn should_update_cases() {
@@ -356,5 +402,83 @@ mod tests {
     #[test]
     fn hex_is_lowercase_and_padded() {
         assert_eq!(hex(&[0, 15, 255]), "000fff");
+    }
+
+    fn sha_of(bytes: &[u8]) -> String {
+        hex(&Sha256::digest(bytes))
+    }
+
+    fn channel_body(
+        receiver: mpsc::Receiver<Vec<u8>>,
+    ) -> impl Stream<Item = Result<Vec<u8>, Infallible>> {
+        stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|chunk| (Ok(chunk), receiver))
+        })
+    }
+
+    #[tokio::test]
+    async fn a_manifest_without_a_checksum_is_refused_before_downloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("handoff.exe.new");
+        for missing in ["", "  "] {
+            let err = download_verified("http://127.0.0.1:9/dl/handoff.exe", missing, &dst)
+                .await
+                .unwrap_err();
+            assert_eq!(err, NO_CHECKSUM);
+        }
+        assert!(!dst.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_download_finishes_while_data_keeps_coming() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("handoff.exe.new");
+        let pieces: Vec<Vec<u8>> = (0..5u8).map(|piece| vec![piece; 1024]).collect();
+        let whole = pieces.concat();
+        let (sender, receiver) = mpsc::channel(1);
+        let save = tokio::spawn({
+            let dst = dst.clone();
+            let expected = sha_of(&whole);
+            async move { save_verified(channel_body(receiver), &expected, &dst, READ_IDLE).await }
+        });
+        let started = tokio::time::Instant::now();
+        for piece in pieces {
+            sender.send(piece).await.unwrap();
+            tokio::time::advance(Duration::from_secs(20)).await;
+        }
+        drop(sender);
+        save.await.unwrap().unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(100));
+        assert_eq!(std::fs::read(&dst).unwrap(), whole);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_download_gives_up_after_the_idle_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("handoff.exe.new");
+        let (sender, receiver) = mpsc::channel(1);
+        sender.send(vec![1; 16]).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let err = save_verified(channel_body(receiver), &sha_of(b"x"), &dst, READ_IDLE)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "download the update: no data for 30 s, giving up");
+        let waited = started.elapsed();
+        assert!(waited >= READ_IDLE && waited < READ_IDLE + Duration::from_secs(1));
+        drop(sender);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_checksum_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("handoff.exe.new");
+        let body = stream::iter([Ok::<_, Infallible>(b"new build".to_vec())]);
+        let err = save_verified(body, &sha_of(b"other build"), &dst, READ_IDLE)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("sha256 mismatch"), "{err}");
+        let body = stream::iter([Ok::<_, Infallible>(b"new build".to_vec())]);
+        let upper = sha_of(b"new build").to_uppercase();
+        save_verified(body, &upper, &dst, READ_IDLE).await.unwrap();
     }
 }
