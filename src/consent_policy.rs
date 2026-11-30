@@ -59,8 +59,9 @@ impl Category {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Decision {
+    #[default]
     NotRequired,
     PromptAllow,
     PromptAllowOnce,

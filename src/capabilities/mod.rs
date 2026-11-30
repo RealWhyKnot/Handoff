@@ -49,7 +49,7 @@ use std::time::Duration;
 use crate::dispatch::{Ctx, Handler, HandlerError, Param, ParamType, Router, Spec, handler};
 use crate::relay::Bridge;
 
-pub use consent::{deny_all_risky, last_consent_decision, ledger};
+pub use consent::{deny_all_risky, ledger};
 pub use tunnel::{enqueue_tunnel_frame, is_tunnel_frame_kind};
 
 pub fn register_all(r: &mut Router, bridge: Option<Bridge>) {

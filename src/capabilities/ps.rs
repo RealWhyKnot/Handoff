@@ -104,7 +104,6 @@ async fn ps_exec(ctx: Ctx, args: Args) -> CapResult {
 
 #[cfg(test)]
 mod tests {
-    use super::super::consent::last_consent_decision;
     use super::super::consent::testing::SessionGuard;
     use super::*;
     use crate::consent::{Decision, Prompt};
@@ -329,17 +328,14 @@ mod tests {
         let mut router = Router::new();
         register(&mut router);
         let run = || json!({"script": "Write-Output ok", "consent_minutes": 15});
-        router
+        let first = router
             .dispatch(Ctx::default(), "ps.exec", args(run()))
             .await;
-        assert_eq!(
-            last_consent_decision("ps.exec"),
-            Decision::PromptAllowFor(15)
-        );
-        router
+        let second = router
             .dispatch(Ctx::default(), "ps.exec", args(run()))
             .await;
-        assert_eq!(last_consent_decision("ps.exec"), Decision::GrantCached);
+        assert_eq!(first.consent, Decision::PromptAllowFor(15));
+        assert_eq!(second.consent, Decision::GrantCached);
         assert_eq!(Decision::GrantCached.as_str(), "grant_cached");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         reset_history();

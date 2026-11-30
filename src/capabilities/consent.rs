@@ -1,24 +1,15 @@
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::consent::{Decision, Ledger, Request, system_prompt};
+use crate::consent::{Ledger, Request, system_prompt};
 use crate::dispatch::{Ctx, HandlerError};
 
 static SESSION_LEDGER: LazyLock<Mutex<Arc<Ledger>>> =
     LazyLock::new(|| Mutex::new(Arc::new(Ledger::new(system_prompt()))));
 static DENY_ALL_RISKY: AtomicBool = AtomicBool::new(false);
-static LAST_DECISION: LazyLock<Mutex<BTreeMap<String, Decision>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn session() -> std::sync::MutexGuard<'static, Arc<Ledger>> {
     SESSION_LEDGER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn decisions() -> std::sync::MutexGuard<'static, BTreeMap<String, Decision>> {
-    LAST_DECISION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -33,7 +24,6 @@ pub fn reset_risk_consent() {
         ledger.deny_everything();
     }
     *session() = ledger;
-    decisions().clear();
 }
 
 #[must_use]
@@ -44,14 +34,6 @@ pub fn ledger() -> Arc<Ledger> {
 pub fn deny_all_risky() {
     DENY_ALL_RISKY.store(true, Ordering::SeqCst);
     ledger().deny_everything();
-}
-
-#[must_use]
-pub fn last_consent_decision(kind: &str) -> Decision {
-    decisions()
-        .get(kind)
-        .copied()
-        .unwrap_or(Decision::NotRequired)
 }
 
 pub async fn require_risk_consent(
@@ -68,6 +50,7 @@ pub async fn require_risk_consent_showing(
     summary: &str,
     detail: Option<&str>,
 ) -> Result<(), HandlerError> {
+    let waiting = ctx.consent_record.waiting();
     let (decision, result) = ledger()
         .require(
             &ctx.cancel,
@@ -76,7 +59,8 @@ pub async fn require_risk_consent_showing(
                 .showing(detail),
         )
         .await;
-    decisions().insert(kind.to_string(), decision);
+    drop(waiting);
+    ctx.consent_record.record(decision);
     result.map_err(|e| HandlerError::plain(e.to_string()))
 }
 
@@ -120,7 +104,7 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::SessionGuard;
     use super::*;
-    use crate::consent::Prompt;
+    use crate::consent::{Decision, Prompt};
     use std::sync::atomic::AtomicUsize;
 
     fn allow_all() -> (Prompt, Arc<AtomicUsize>) {
@@ -137,23 +121,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consent_is_asked_and_the_decision_is_recorded() {
+    async fn each_command_keeps_its_own_decision() {
         let (prompt, calls) = allow_all();
         let _guard = SessionGuard::with_prompt(prompt);
-        let cancel = Ctx::default();
-        require_risk_consent(&cancel, "fs.write", "Writes a file.")
+        let first = Ctx::default();
+        require_risk_consent(&first, "fs.write", "Writes a file.")
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            last_consent_decision("fs.write"),
-            Decision::PromptAllowFor(15)
-        );
-        require_risk_consent(&cancel, "fs.write", "Writes a file.")
+        let second = Ctx::default();
+        require_risk_consent(&second, "fs.write", "Writes a file.")
             .await
             .unwrap();
-        assert_eq!(last_consent_decision("fs.write"), Decision::GrantCached);
-        assert_eq!(last_consent_decision("sys.info"), Decision::NotRequired);
+        let ungated = Ctx::default();
+        require_risk_consent(&ungated, "sys.info", "Reads info.")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            first.consent_record.decision(),
+            Decision::PromptAllowFor(15)
+        );
+        assert_eq!(second.consent_record.decision(), Decision::GrantCached);
+        assert_eq!(ungated.consent_record.decision(), Decision::NotRequired);
+        assert_eq!(*first.consent_record.subscribe_waiting().borrow(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_an_answer_is_visible_to_the_command() {
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let released = Arc::new(Mutex::new(Some(released)));
+        let prompt: Prompt = Arc::new(move |_, _| {
+            let released = released
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            Box::pin(async move {
+                if let Some(released) = released {
+                    let _ = released.await;
+                }
+                Ok(crate::consent::Answer::Once)
+            })
+        });
+        let _guard = SessionGuard::with_prompt(prompt);
+        let ctx = Ctx::default();
+        let mut waiting = ctx.consent_record.subscribe_waiting();
+        let asking = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move { require_risk_consent(&ctx, "ps.exec", "Runs it.").await })
+        };
+        waiting.wait_for(|count| *count == 1).await.unwrap();
+        release.send(()).unwrap();
+        waiting.wait_for(|count| *count == 0).await.unwrap();
+        asking.await.unwrap().unwrap();
+        assert_eq!(ctx.consent_record.decision(), Decision::PromptAllowOnce);
     }
 
     #[tokio::test]
@@ -173,6 +194,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.message, "the host declined this request");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(last_consent_decision("fs.write"), Decision::PromptDeny);
+        assert_eq!(cancel.consent_record.decision(), Decision::PromptDeny);
     }
 }

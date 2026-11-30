@@ -3,7 +3,6 @@ use super::new_progress::PROGRESS_DRAIN;
 use super::new_progress::progress_forwarder;
 use super::summary::summarize_result;
 use crate::audit::{self, Logger};
-use crate::capabilities;
 use crate::consent::{Decision, category_for};
 use crate::console::{self, human_duration, plain_error};
 use crate::dispatch::{Ctx, Outcome, Router};
@@ -222,11 +221,7 @@ impl Jobs {
         let Some(log) = &self.audit else {
             return;
         };
-        let decision = audit_decision(
-            capabilities::last_consent_decision(&cmd.kind),
-            ending,
-            category_for(&cmd.kind).is_some(),
-        );
+        let decision = audit_decision(out.consent, ending, category_for(&cmd.kind).is_some());
         let result = match ending {
             Ending::Refused => "denied",
             Ending::Done => "ok",
@@ -255,13 +250,10 @@ impl Jobs {
     }
 }
 
-pub(super) fn audit_decision(last: Decision, ending: Ending, gated: bool) -> Decision {
-    if !gated {
-        return Decision::NotRequired;
-    }
+pub(super) fn audit_decision(decision: Decision, ending: Ending, gated: bool) -> Decision {
     match ending {
+        _ if !gated => Decision::NotRequired,
         Ending::Refused => Decision::PromptDeny,
-        _ if last == Decision::PromptDeny => Decision::PromptAllow,
-        _ => last,
+        _ => decision,
     }
 }

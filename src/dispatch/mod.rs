@@ -1,3 +1,4 @@
+pub mod command_consent;
 pub mod failure;
 pub mod spec;
 
@@ -11,8 +12,9 @@ use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::consent::{Ask, take_ask};
+use crate::consent::{Ask, Decision, take_ask};
 
+pub use command_consent::{CommandConsent, ConsentWait};
 pub use failure::{Failure, HandlerError};
 pub use spec::{Bound, Clamp, Param, ParamType, Spec};
 
@@ -26,6 +28,7 @@ pub struct Ctx {
     pub cancel: CancellationToken,
     pub progress: Option<Progress>,
     pub consent: Ask,
+    pub consent_record: CommandConsent,
 }
 
 impl Ctx {
@@ -35,7 +38,14 @@ impl Ctx {
             cancel,
             progress: None,
             consent: Ask::Default,
+            consent_record: CommandConsent::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_consent_record(mut self, record: CommandConsent) -> Ctx {
+        self.consent_record = record;
+        self
     }
 
     #[must_use]
@@ -141,6 +151,7 @@ pub struct Outcome {
     pub detail: Option<Value>,
     pub clamped: Vec<Clamp>,
     pub ignored: Vec<String>,
+    pub consent: Decision,
 }
 
 struct AbortOnDrop(JoinHandle<CapResult>);
@@ -186,6 +197,13 @@ impl Router {
     }
 
     pub async fn dispatch(&self, ctx: Ctx, kind: &str, args: Args) -> Outcome {
+        let record = ctx.consent_record.clone();
+        let mut out = self.run(ctx, kind, args).await;
+        out.consent = record.decision();
+        out
+    }
+
+    async fn run(&self, ctx: Ctx, kind: &str, args: Args) -> Outcome {
         let t0 = Instant::now();
         let elapsed = |t0: Instant| crate::util::millis_i64(t0.elapsed());
         let Some(h) = self.handlers.get(kind).cloned() else {

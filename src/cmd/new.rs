@@ -434,8 +434,12 @@ mod tests {
             Decision::PromptDeny
         );
         assert_eq!(
-            audit_decision(Decision::PromptDeny, Ending::Done, true),
-            Decision::PromptAllow
+            audit_decision(Decision::PromptAllowOnce, Ending::Done, true),
+            Decision::PromptAllowOnce
+        );
+        assert_eq!(
+            audit_decision(Decision::PromptDeny, Ending::Stopped, true),
+            Decision::PromptDeny
         );
         assert_eq!(
             audit_decision(Decision::GrantCached, Ending::Done, true),
