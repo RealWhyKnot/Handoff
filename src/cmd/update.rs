@@ -101,7 +101,10 @@ pub fn sweep_stale_update() {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_IDLE: Duration = Duration::from_secs(30);
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
-const NO_CHECKSUM: &str = "the update manifest has no sha256 checksum, so Handoff won't install a download it can't verify";
+const NO_CHECKSUM: &str = concat!(
+    "the update manifest has no sha256 checksum, ",
+    "so Handoff won't install a download it can't verify"
+);
 
 fn client() -> Result<reqwest::Client, String> {
     util::install_crypto_provider();
@@ -185,7 +188,7 @@ where
         let Some(chunk) = next else {
             break;
         };
-        let chunk = chunk.map_err(|e| format!("download the update: {e}"))?;
+        let chunk = chunk.map_err(|err| format!("download the update: {err}"))?;
         let bytes = chunk.as_ref();
         file.write_all(bytes)
             .map_err(|e| format!("write {}: {e}", dst.display()))?;

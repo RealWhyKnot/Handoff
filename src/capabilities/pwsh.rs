@@ -14,7 +14,13 @@ pub const STDERR_CAP: usize = 512 << 10;
 pub const MAX_PROCESSES: usize = 4;
 const LINE_CAP: usize = 16 << 10;
 const MESSAGE_CAP: usize = 4 << 10;
-const BOOTSTRAP: &str = "try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}; $OutputEncoding = New-Object Text.UTF8Encoding $false; . ([scriptblock]::Create((New-Object IO.StreamReader([Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false))).ReadToEnd())); exit 0";
+const BOOTSTRAP: &str = concat!(
+    "try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}; ",
+    "$OutputEncoding = New-Object Text.UTF8Encoding $false; ",
+    ". ([scriptblock]::Create((New-Object IO.StreamReader(",
+    "[Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false))).ReadToEnd())); ",
+    "exit 0"
+);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -38,9 +44,13 @@ pub enum Echo {
 pub async fn process_slot(cancel: &CancellationToken) -> Result<SemaphorePermit<'static>, Failure> {
     tokio::select! {
         permit = PROCESSES.acquire() => {
-            permit.map_err(|_closed| Failure::new("could not start a process: the process limit is closed"))
+            permit.map_err(|_closed| {
+                Failure::new("could not start a process: the process limit is closed")
+            })
         }
-        () = cancel.cancelled() => Err(Failure::new("cancelled while waiting for a free process slot")),
+        () = cancel.cancelled() => {
+            Err(Failure::new("cancelled while waiting for a free process slot"))
+        }
     }
 }
 

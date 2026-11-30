@@ -20,7 +20,8 @@ impl ProcessTree {
             Ok(tree) => Some(tree),
             Err(error) => {
                 tracing::warn!(
-                    "powershell runs outside a job object, so stopping it may leave its child processes running: {error}"
+                    "powershell runs outside a job object, so stopping it may leave its children \
+                     running: {error}"
                 );
                 None
             }
@@ -36,14 +37,14 @@ impl ProcessTree {
     }
 
     fn adopt(process: RawHandle) -> std::io::Result<ProcessTree> {
-        // SAFETY: no security attributes and no name are passed, so there are no pointers to keep alive.
+        // SAFETY: no security attributes or name are passed, so no pointer must stay alive.
         let job =
             unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(std::io::Error::other)?;
         // SAFETY: the handle was just created, is open, and nothing else owns or closes it.
         let job = unsafe { OwnedHandle::from_raw_handle(job.0) };
         let tree = ProcessTree { job };
         tree.set_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
-        // SAFETY: the job handle is owned by tree and the process handle by the caller's Child, both open.
+        // SAFETY: tree owns the open job handle and the caller's Child owns the open process.
         unsafe { AssignProcessToJobObject(tree.handle(), HANDLE(process)) }
             .map_err(std::io::Error::other)?;
         Ok(tree)
@@ -58,7 +59,7 @@ impl ProcessTree {
         limits.BasicLimitInformation.LimitFlags = flags;
         let size = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
             .map_err(std::io::Error::other)?;
-        // SAFETY: limits is a live JOBOBJECT_EXTENDED_LIMIT_INFORMATION and size is exactly its size.
+        // SAFETY: limits is a live JOBOBJECT_EXTENDED_LIMIT_INFORMATION and size is its size.
         unsafe {
             SetInformationJobObject(
                 self.handle(),

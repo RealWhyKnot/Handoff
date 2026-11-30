@@ -335,8 +335,8 @@ mod tests {
     #[test]
     fn exec_list_prints_allowed_kinds() {
         quiet_env();
-        let relay = serve(Arc::new(|r| {
-            assert!(r.path.ends_with("/meta"), "{}", r.path);
+        let relay = serve(Arc::new(|req| {
+            assert!(req.path.ends_with("/meta"), "{}", req.path);
             (
                 200,
                 r#"{"ready":true,"allowed_kinds":["sys.info","fs.read"]}"#.into(),
@@ -371,15 +371,15 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let (seen2, bodies2) = (Arc::clone(&seen), Arc::clone(&bodies));
-        let relay = serve(Arc::new(move |r| {
+        let relay = serve(Arc::new(move |req| {
             seen2
                 .lock()
                 .unwrap()
-                .push(format!("{} {}", r.method, r.path));
+                .push(format!("{} {}", req.method, req.path));
             bodies2
                 .lock()
                 .unwrap()
-                .push(serde_json::from_str(&r.body).unwrap());
+                .push(serde_json::from_str(&req.body).unwrap());
             (200, r#"{"ok":true,"result":"hi"}"#.into())
         }));
         let code = exec(&strs(&[
@@ -426,9 +426,9 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let polls = Arc::new(AtomicUsize::new(0));
         let (seen2, polls2) = (Arc::clone(&seen), Arc::clone(&polls));
-        let relay = serve(Arc::new(move |r| {
-            let path = r.path.split('?').next().unwrap_or("").to_string();
-            seen2.lock().unwrap().push(format!("{} {path}", r.method));
+        let relay = serve(Arc::new(move |req| {
+            let path = req.path.split('?').next().unwrap_or("").to_string();
+            seen2.lock().unwrap().push(format!("{} {path}", req.method));
             if path.ends_with("/run") {
                 return (
                     202,
@@ -464,8 +464,8 @@ mod tests {
     #[test]
     fn exec_reports_a_command_that_expired_while_waiting() {
         quiet_env();
-        let relay = serve(Arc::new(|r| {
-            if r.path.split('?').next().unwrap_or("").ends_with("/run") {
+        let relay = serve(Arc::new(|req| {
+            if req.path.split('?').next().unwrap_or("").ends_with("/run") {
                 (202, r#"{"command_id":"c_gone","status":"pending"}"#.into())
             } else {
                 (410, r#"{"error":"command expired","id":"c_gone"}"#.into())
