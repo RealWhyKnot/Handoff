@@ -104,9 +104,10 @@ async fn ps_exec(ctx: Ctx, args: Args) -> CapResult {
 
 #[cfg(test)]
 mod tests {
+    use super::super::consent::last_consent_decision;
     use super::super::consent::testing::SessionGuard;
     use super::*;
-    use crate::consent::Prompt;
+    use crate::consent::{Decision, Prompt};
     use serde_json::Value;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -318,6 +319,30 @@ mod tests {
         assert_eq!(res["exit_code"], json!(0));
         assert!(res["stdout"].as_str().unwrap().contains("ok"));
         assert_eq!(res["stderr"], json!(""));
+    }
+
+    #[tokio::test]
+    async fn back_to_back_timed_runs_reuse_the_first_answer() {
+        let (prompt, calls) = counting_prompt(true);
+        let _guard = SessionGuard::with_prompt(prompt);
+        reset_history();
+        let mut router = Router::new();
+        register(&mut router);
+        let run = || json!({"script": "Write-Output ok", "consent_minutes": 15});
+        router
+            .dispatch(Ctx::default(), "ps.exec", args(run()))
+            .await;
+        assert_eq!(
+            last_consent_decision("ps.exec"),
+            Decision::PromptAllowFor(15)
+        );
+        router
+            .dispatch(Ctx::default(), "ps.exec", args(run()))
+            .await;
+        assert_eq!(last_consent_decision("ps.exec"), Decision::GrantCached);
+        assert_eq!(Decision::GrantCached.as_str(), "grant_cached");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        reset_history();
     }
 
     #[tokio::test]

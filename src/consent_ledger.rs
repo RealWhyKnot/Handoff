@@ -203,7 +203,7 @@ impl Ledger {
                         Some(exp) if now >= exp => {
                             st.grants.remove(&category);
                         }
-                        Some(exp) if needs.is_some_and(|d| exp - now < d) => {}
+                        Some(exp) if needs.is_some_and(|asked| exp - g.granted_at < asked) => {}
                         _ => return (Decision::GrantCached, Ok(())),
                     }
                 }

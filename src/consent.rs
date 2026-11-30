@@ -728,15 +728,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn asking_for_more_than_is_left_asks_again() {
-        let (p, calls) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
-        assert!(l.require(&tok(), req("ps.exec")).await.1.is_ok());
-        l.advance(Duration::from_mins(10));
+    async fn asking_for_more_than_was_granted_asks_again() {
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
+        assert!(ledger.require(&tok(), req("ps.exec")).await.1.is_ok());
+        ledger.advance(Duration::from_mins(10));
 
-        for ask in [Ask::Default, Ask::Once, Ask::Minutes(3)] {
+        for ask in [Ask::Default, Ask::Once, Ask::Minutes(3), Ask::Minutes(15)] {
             assert_eq!(
-                l.require(&tok(), asked("ps.exec", ask)).await.0,
+                ledger.require(&tok(), asked("ps.exec", ask)).await.0,
                 Decision::GrantCached,
                 "{ask:?}"
             );
@@ -744,17 +744,146 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         assert_eq!(
-            l.require(&tok(), asked("ps.exec", Ask::Minutes(10)))
+            ledger
+                .require(&tok(), asked("ps.exec", Ask::Minutes(16)))
                 .await
                 .0,
-            Decision::PromptAllowFor(10)
+            Decision::PromptAllowFor(16)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        l.advance(Duration::from_mins(9));
+        ledger.advance(Duration::from_mins(15));
         assert_eq!(
-            l.require(&tok(), req("ps.exec")).await.0,
+            ledger
+                .require(&tok(), asked("ps.exec", Ask::Minutes(16)))
+                .await
+                .0,
             Decision::GrantCached
         );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn same_timed_ask_a_minute_later_reuses_the_grant() {
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
+        assert_eq!(
+            ledger
+                .require(&tok(), asked("ps.exec", Ask::Minutes(15)))
+                .await
+                .0,
+            Decision::PromptAllowFor(15)
+        );
+        ledger.advance(Duration::from_mins(1));
+        assert_eq!(
+            ledger
+                .require(&tok(), asked("ps.exec", Ask::Minutes(15)))
+                .await
+                .0,
+            Decision::GrantCached
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn repeated_timed_asks_within_the_grant_prompt_once() {
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
+        assert_eq!(
+            ledger
+                .require(&tok(), asked("ps.exec", Ask::Minutes(30)))
+                .await
+                .0,
+            Decision::PromptAllowFor(30)
+        );
+        for _ in 0..3 {
+            ledger.advance(Duration::from_secs(40));
+            assert_eq!(
+                ledger
+                    .require(&tok(), asked("ps.exec", Ask::Minutes(30)))
+                    .await
+                    .0,
+                Decision::GrantCached
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn longer_timed_ask_than_the_grant_asks_again() {
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
+        assert_eq!(
+            ledger
+                .require(&tok(), asked("ps.exec", Ask::Minutes(15)))
+                .await
+                .0,
+            Decision::PromptAllowFor(15)
+        );
+        assert_eq!(
+            ledger
+                .require(&tok(), asked("ps.exec", Ask::Minutes(60)))
+                .await
+                .0,
+            Decision::PromptAllowFor(60)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn timed_ask_after_the_grant_ran_out_asks_again() {
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
+        assert_eq!(
+            ledger
+                .require(&tok(), asked("ps.exec", Ask::Minutes(15)))
+                .await
+                .0,
+            Decision::PromptAllowFor(15)
+        );
+        ledger.advance(Duration::from_mins(15));
+        assert_eq!(
+            ledger
+                .require(&tok(), asked("ps.exec", Ask::Minutes(15)))
+                .await
+                .0,
+            Decision::PromptAllowFor(15)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn plain_request_reuses_a_timed_grant() {
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
+        assert_eq!(
+            ledger
+                .require(&tok(), asked("ps.exec", Ask::Minutes(30)))
+                .await
+                .0,
+            Decision::PromptAllowFor(30)
+        );
+        ledger.advance(Duration::from_mins(20));
+        assert_eq!(
+            ledger.require(&tok(), req("ps.exec")).await.0,
+            Decision::GrantCached
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn just_once_answer_to_a_timed_ask_is_not_remembered() {
+        let (prompt, calls) = counting(Answer::Once, 0);
+        let ledger = Ledger::new(prompt);
+        for _ in 0..2 {
+            assert_eq!(
+                ledger
+                    .require(&tok(), asked("ps.exec", Ask::Minutes(15)))
+                    .await,
+                (Decision::PromptAllowOnce, Ok(()))
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(ledger.grants().is_empty());
     }
 
     #[tokio::test]
