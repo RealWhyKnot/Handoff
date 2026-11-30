@@ -14,7 +14,9 @@ pub const STDERR_CAP: usize = 512 << 10;
 pub const MAX_PROCESSES: usize = 4;
 const LINE_CAP: usize = 16 << 10;
 const MESSAGE_CAP: usize = 4 << 10;
-const BOOTSTRAP: &str = ". ([scriptblock]::Create((New-Object IO.StreamReader([Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false))).ReadToEnd())); exit 0";
+const BOOTSTRAP: &str = "try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}; $OutputEncoding = New-Object Text.UTF8Encoding $false; . ([scriptblock]::Create((New-Object IO.StreamReader([Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false))).ReadToEnd())); exit 0";
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static PROCESSES: Semaphore = Semaphore::const_new(MAX_PROCESSES);
 
@@ -87,6 +89,8 @@ pub async fn run_pwsh_echo(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
 
     let mut child = command.spawn().map_err(spawn_failed)?;
     let (Some(mut stdin), Some(stdout), Some(stderr)) =
@@ -470,6 +474,28 @@ mod tests {
             err.message
         );
         assert_eq!(err.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn non_ascii_output_comes_back_intact() {
+        if !cfg!(windows) {
+            return;
+        }
+        let german = "Gr\u{fc}\u{df}e";
+        let russian = "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}, \u{43c}\u{438}\u{440}";
+        let script = format!(
+            "Write-Output '{german}'\nWrite-Output '{russian}'\n[Console]::Error.WriteLine('{russian} {german}')"
+        );
+        let res = run_pwsh_full(&CancellationToken::new(), &script)
+            .await
+            .unwrap();
+        let stdout = String::from_utf8(res.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+        assert_eq!(lines, [german, russian]);
+        assert_eq!(
+            String::from_utf8(res.stderr).unwrap().trim(),
+            format!("{russian} {german}")
+        );
     }
 
     #[tokio::test]
