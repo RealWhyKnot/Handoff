@@ -5,6 +5,18 @@ use crate::util;
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
 
+const MAX_COMMAND_TIMEOUT_MS: u64 = 60 * 60 * 1000;
+const LONGEST_POLL: Duration = Duration::from_secs(25);
+const REQUEST_GRACE: Duration = Duration::from_secs(15);
+const UNKNOWN_ID_PAUSE: Duration = Duration::from_secs(1);
+
+struct Awaited<'a> {
+    relay: &'a str,
+    token: &'a str,
+    kind: &'a str,
+    command_id: &'a str,
+}
+
 pub(super) fn client() -> Result<reqwest::Client, String> {
     util::install_crypto_provider();
     reqwest::Client::builder()
@@ -64,6 +76,18 @@ pub fn build_exec_payload(
     Ok(payload)
 }
 
+pub(super) fn stamp_command(payload: &mut Map<String, Value>, timeout: Duration) {
+    payload
+        .entry("id")
+        .or_insert_with(|| json!(util::unique_id("c")));
+    let millis = u64::try_from(timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .min(MAX_COMMAND_TIMEOUT_MS);
+    if millis > 0 {
+        payload.entry("timeout_ms").or_insert_with(|| json!(millis));
+    }
+}
+
 #[must_use]
 pub fn view_token_from(input: &str) -> String {
     let s = input.trim();
@@ -100,66 +124,95 @@ pub(super) async fn run_command(
     token: &str,
     payload: &Map<String, Value>,
     timeout: Duration,
-    deadline: Instant,
+    until: Instant,
 ) -> Result<(Vec<u8>, u16), String> {
     let run_url = format!(
         "{relay}/api/sessions/{token}/run?wait_ms={}",
         timeout.as_millis()
     );
-    let (body, status) = post_json(&run_url, payload, deadline).await?;
-    if status != 404 {
-        return Ok((body, status));
-    }
-
-    if let Ok(Value::Object(probe)) = serde_json::from_slice::<Value>(&body) {
-        let msg = probe.get("error").and_then(Value::as_str).unwrap_or("");
-        if msg.contains("view token") {
-            return Ok((body, status));
+    let (body, status) = post_json(&run_url, payload, until + REQUEST_GRACE).await?;
+    match status {
+        202 => {
+            let kind = payload.get("kind").and_then(Value::as_str).unwrap_or("");
+            match command_id_in(&body) {
+                Some(command_id) => {
+                    let target = Awaited {
+                        relay,
+                        token,
+                        kind,
+                        command_id: &command_id,
+                    };
+                    await_result(&target, until).await
+                }
+                None => Ok((body, status)),
+            }
         }
+        404 if !names_the_view_token(&body) => queue_and_await(relay, token, payload, until).await,
+        _ => Ok((body, status)),
     }
-    queue_and_await(relay, token, payload, timeout, deadline).await
+}
+
+fn names_the_view_token(body: &[u8]) -> bool {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(probe)) => probe
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.contains("view token")),
+        _ => false,
+    }
+}
+
+fn command_id_in(body: &[u8]) -> Option<String> {
+    let parsed = serde_json::from_slice::<Value>(body).ok()?;
+    let command_id = parsed.get("command_id")?.as_str()?;
+    (!command_id.is_empty()).then(|| command_id.to_string())
 }
 
 async fn queue_and_await(
     relay: &str,
     token: &str,
     payload: &Map<String, Value>,
-    timeout: Duration,
-    ctx_deadline: Instant,
+    until: Instant,
 ) -> Result<(Vec<u8>, u16), String> {
     let (ack_body, ack_status) = post_json(
         &format!("{relay}/api/sessions/{token}/cmd"),
         payload,
-        ctx_deadline,
+        until + REQUEST_GRACE,
     )
     .await?;
     if ack_status != 200 {
         return Ok((ack_body, ack_status));
     }
-
-    let command_id = match serde_json::from_slice::<Value>(&ack_body) {
-        Ok(v) => v
-            .get("command_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        Err(_) => String::new(),
-    };
-    if command_id.is_empty() {
+    let Some(command_id) = command_id_in(&ack_body) else {
         return Ok((ack_body, ack_status));
-    }
-
+    };
     let kind = payload.get("kind").and_then(Value::as_str).unwrap_or("");
-    let deadline = Instant::now() + timeout;
+    let target = Awaited {
+        relay,
+        token,
+        kind,
+        command_id: &command_id,
+    };
+    await_result(&target, until).await
+}
+
+async fn await_result(target: &Awaited<'_>, until: Instant) -> Result<(Vec<u8>, u16), String> {
+    let Awaited {
+        relay,
+        token,
+        kind,
+        command_id,
+    } = *target;
     let result_url = format!("{relay}/api/sessions/{token}/cmd/{command_id}");
+    let deadline = until + REQUEST_GRACE;
     let http = client()?;
 
-    while Instant::now() < deadline {
-        let wait = remaining(deadline).min(Duration::from_secs(25));
+    while Instant::now() < until {
+        let wait = remaining(until).min(LONGEST_POLL);
         let url = format!("{result_url}?wait_ms={}", wait.as_millis());
         let resp = http
             .get(&url)
-            .timeout(remaining(ctx_deadline))
+            .timeout(remaining(deadline))
             .send()
             .await
             .map_err(|e| describe(&e, "Get", &url))?;
@@ -178,15 +231,13 @@ async fn queue_and_await(
         match status {
             200 => {
                 if let Some(Value::Object(inner)) = got.get("payload") {
-                    return Ok((reshape_result(inner, kind, &command_id), 200));
+                    return Ok((reshape_result(inner, kind, command_id), 200));
                 }
-                if got.get("status") == Some(&json!("pending")) {
-                    continue;
+                if got.get("status") != Some(&json!("pending")) {
+                    return Ok((raw, 200));
                 }
-                return Ok((raw, 200));
             }
-            410 => return Ok((raw, 410)),
-            404 => {}
+            404 => tokio::time::sleep(remaining(until).min(UNKNOWN_ID_PAUSE)).await,
             other => return Ok((raw, other)),
         }
     }

@@ -10,12 +10,8 @@ use crate::zwire::{Packer, Unpacker};
 use base64::Engine;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio_tungstenite::tungstenite::Message;
@@ -263,13 +259,7 @@ impl TunnelClient {
     }
 }
 
+#[must_use]
 pub fn new_stream_id() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let mut h = RandomState::new().build_hasher();
-    h.write_u128(nanos);
-    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-    format!("s_{:016x}", h.finish())
+    crate::util::unique_id("s")
 }

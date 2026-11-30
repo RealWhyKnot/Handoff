@@ -1,6 +1,6 @@
 use super::exec_describe::describe_command;
 use super::exec_describe::exec_list;
-use super::exec_relay::run_command;
+use super::exec_relay::{run_command, stamp_command};
 use super::exec_render::print_exec_result;
 use super::exec_render::reply_field;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ pub use super::exec_relay::reshape_result;
 pub use super::exec_relay::view_token_from;
 pub use super::exec_render::render_table;
 use super::flags::{Def, FlagError, parse_options};
+use crate::consent::PROMPT_TIMEOUT;
 use crate::console::{self, human_duration, plain_error};
 use crate::util;
 
@@ -23,7 +24,11 @@ pub const EXIT_FAILED: i32 = 4;
 const EXEC_FLAGS: [Def; 5] = [
     Def::list("arg", "command argument as key=value (repeatable)"),
     Def::string("args-json", "command arguments as a JSON object", ""),
-    Def::duration("timeout", "how long to wait for the result", "1m0s"),
+    Def::duration(
+        "timeout",
+        "how long the command may run, not counting time spent waiting for approval",
+        "1m0s",
+    ),
     Def::boolean("list", "list the commands this session accepts"),
     Def::string(
         "describe",
@@ -75,9 +80,10 @@ pub fn exec(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let deadline = Instant::now() + timeout + Duration::from_secs(15);
+    let started = Instant::now();
 
     if list {
+        let deadline = started + timeout + Duration::from_secs(15);
         return runtime.block_on(exec_list(&opts.relay, &token, deadline));
     }
     if rest.len() < 2 {
@@ -85,20 +91,21 @@ pub fn exec(args: &[String]) -> i32 {
         return EXIT_USAGE;
     }
 
-    let payload = match build_exec_payload(&rest[1], &pairs, &args_json) {
+    let mut payload = match build_exec_payload(&rest[1], &pairs, &args_json) {
         Ok(p) => p,
         Err(err) => {
             crate::errln!("{err}");
             return EXIT_USAGE;
         }
     };
+    stamp_command(&mut payload, timeout);
 
     let result = runtime.block_on(run_command(
         &opts.relay,
         &token,
         &payload,
         timeout,
-        deadline,
+        started + timeout + PROMPT_TIMEOUT,
     ));
     let (body, status) = match result {
         Ok(v) => v,
@@ -124,10 +131,11 @@ pub fn exec(args: &[String]) -> i32 {
         crate::outln!("{}", util::go_pretty_json(&Value::Object(reply.clone())));
     }
 
-    report(status, &reply, opts.json, timeout)
+    let waited = Duration::from_secs(started.elapsed().as_secs());
+    report(status, &reply, opts.json, waited)
 }
 
-fn report(status: u16, reply: &Reply, json: bool, timeout: Duration) -> i32 {
+fn report(status: u16, reply: &Reply, json: bool, waited: Duration) -> i32 {
     match status {
         200 => {
             let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -140,7 +148,7 @@ fn report(status: u16, reply: &Reply, json: bool, timeout: Duration) -> i32 {
             if !json {
                 crate::errln!(
                     "Still running after {}. Fetch the result later at {}",
-                    human_duration(timeout),
+                    human_duration(waited),
                     reply_field(reply, "result_url")
                 );
             }
@@ -170,6 +178,7 @@ mod tests {
     struct Request {
         method: String,
         path: String,
+        body: String,
     }
 
     type Responder = dyn Fn(&Request) -> (u16, String) + Send + Sync;
@@ -213,7 +222,8 @@ mod tests {
                         }
                         buf.extend_from_slice(&chunk[..n]);
                     }
-                    let (status, body) = responder(&Request { method, path });
+                    let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+                    let (status, body) = responder(&Request { method, path, body });
                     let reply = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -359,12 +369,17 @@ mod tests {
     fn exec_posts_to_run_with_wait_ms() {
         quiet_env();
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let seen2 = Arc::clone(&seen);
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let (seen2, bodies2) = (Arc::clone(&seen), Arc::clone(&bodies));
         let relay = serve(Arc::new(move |r| {
             seen2
                 .lock()
                 .unwrap()
                 .push(format!("{} {}", r.method, r.path));
+            bodies2
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(&r.body).unwrap());
             (200, r#"{"ok":true,"result":"hi"}"#.into())
         }));
         let code = exec(&strs(&[
@@ -380,6 +395,84 @@ mod tests {
             seen.lock().unwrap().as_slice(),
             ["POST /api/sessions/n1_token/run?wait_ms=5000"]
         );
+        let posted = bodies.lock().unwrap().remove(0);
+        assert_eq!(posted["kind"], json!("sys.info"));
+        assert_eq!(posted["timeout_ms"], json!(5000));
+        let id = posted["id"].as_str().unwrap();
+        assert!(id.starts_with("c_") && id.len() == 18, "{id}");
+    }
+
+    #[test]
+    fn stamp_command_keeps_what_the_caller_set() {
+        let mut payload = build_exec_payload("ps.exec", &[], "").unwrap();
+        stamp_command(&mut payload, Duration::from_hours(5));
+        assert_eq!(payload["timeout_ms"], json!(3_600_000));
+        assert_ne!(payload["id"], json!(""));
+
+        let mut chosen =
+            build_exec_payload("ps.exec", &strs(&["id=mine", "timeout_ms=900"]), "").unwrap();
+        stamp_command(&mut chosen, Duration::from_secs(60));
+        assert_eq!(chosen["id"], json!("mine"));
+        assert_eq!(chosen["timeout_ms"], json!(900));
+
+        let mut unlimited = build_exec_payload("ps.exec", &[], "").unwrap();
+        stamp_command(&mut unlimited, Duration::ZERO);
+        assert!(!unlimited.contains_key("timeout_ms"));
+    }
+
+    #[test]
+    fn exec_follows_a_command_that_outlasts_the_run_wait() {
+        quiet_env();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (seen2, polls2) = (Arc::clone(&seen), Arc::clone(&polls));
+        let relay = serve(Arc::new(move |r| {
+            let path = r.path.split('?').next().unwrap_or("").to_string();
+            seen2.lock().unwrap().push(format!("{} {path}", r.method));
+            if path.ends_with("/run") {
+                return (
+                    202,
+                    r#"{"command_id":"c_slow","kind":"ps.exec","status":"pending","ok":false,"result_url":"/api/sessions/n1_token/cmd/c_slow"}"#
+                        .into(),
+                );
+            }
+            if polls2.fetch_add(1, Ordering::SeqCst) == 0 {
+                return (
+                    200,
+                    r#"{"id":"c_slow","status":"pending","result_url":"/api/sessions/n1_token/cmd/c_slow"}"#
+                        .into(),
+                );
+            }
+            (
+                200,
+                r#"{"id":"c_slow","status":"ok","payload":{"id":"c_slow","ok":true,"result":"done","ignored":["size"]}}"#
+                    .into(),
+            )
+        }));
+        let code = exec(&strs(&["--relay", &relay, "--json", "n1_token", "ps.exec"]));
+        assert_eq!(code, 0);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [
+                "POST /api/sessions/n1_token/run",
+                "GET /api/sessions/n1_token/cmd/c_slow",
+                "GET /api/sessions/n1_token/cmd/c_slow",
+            ]
+        );
+    }
+
+    #[test]
+    fn exec_reports_a_command_that_expired_while_waiting() {
+        quiet_env();
+        let relay = serve(Arc::new(|r| {
+            if r.path.split('?').next().unwrap_or("").ends_with("/run") {
+                (202, r#"{"command_id":"c_gone","status":"pending"}"#.into())
+            } else {
+                (410, r#"{"error":"command expired","id":"c_gone"}"#.into())
+            }
+        }));
+        let code = exec(&strs(&["--relay", &relay, "--json", "n1_token", "ps.exec"]));
+        assert_eq!(code, 1);
     }
 
     #[test]
