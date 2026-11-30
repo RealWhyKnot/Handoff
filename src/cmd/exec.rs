@@ -168,6 +168,7 @@ mod tests {
     use super::*;
     use crate::capabilities::consent::testing::SessionGuard;
     use crate::cmd::exec_describe::local_specs;
+    use crate::cmd::exec_relay::{Awaited, UnknownId, await_result};
     use crate::cmd::exec_render::argument_warnings;
     use serde_json::json;
     use std::io::{Read, Write};
@@ -473,6 +474,48 @@ mod tests {
         }));
         let code = exec(&strs(&["--relay", &relay, "--json", "n1_token", "ps.exec"]));
         assert_eq!(code, 1);
+    }
+
+    async fn await_while_unknown(error: &'static str) -> (Result<(Vec<u8>, u16), String>, usize) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&polls);
+        let relay = serve(Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            (404, format!(r#"{{"error":"{error}"}}"#))
+        }));
+        let target = Awaited {
+            relay: &relay,
+            token: "n1_token",
+            kind: "ps.exec",
+            command_id: "c_lost",
+            unknown: UnknownId {
+                pause: Duration::from_millis(10),
+                give_up_after: Duration::from_millis(50),
+            },
+        };
+        let result = await_result(&target, Instant::now() + Duration::from_hours(1)).await;
+        (result, polls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_command_the_relay_forgot_stops_the_wait() {
+        let (result, polls) = await_while_unknown("unknown command id").await;
+        let err = result.unwrap_err();
+        assert!(
+            err.starts_with("the relay no longer knows command c_lost, so its result is lost."),
+            "{err}"
+        );
+        assert!(polls >= 2, "{polls}");
+    }
+
+    #[tokio::test]
+    async fn a_session_the_relay_forgot_says_so() {
+        let (result, _) = await_while_unknown("unknown view token").await;
+        let err = result.unwrap_err();
+        assert!(
+            err.starts_with("the relay no longer knows this session"),
+            "{err}"
+        );
     }
 
     #[test]

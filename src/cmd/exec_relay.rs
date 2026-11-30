@@ -8,13 +8,23 @@ use std::time::{Duration, Instant};
 const MAX_COMMAND_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 const LONGEST_POLL: Duration = Duration::from_secs(25);
 const REQUEST_GRACE: Duration = Duration::from_secs(15);
-const UNKNOWN_ID_PAUSE: Duration = Duration::from_secs(1);
+const UNKNOWN_ID: UnknownId = UnknownId {
+    pause: Duration::from_secs(1),
+    give_up_after: Duration::from_secs(15),
+};
 
-struct Awaited<'a> {
-    relay: &'a str,
-    token: &'a str,
-    kind: &'a str,
-    command_id: &'a str,
+#[derive(Clone, Copy)]
+pub(super) struct UnknownId {
+    pub(super) pause: Duration,
+    pub(super) give_up_after: Duration,
+}
+
+pub(super) struct Awaited<'a> {
+    pub(super) relay: &'a str,
+    pub(super) token: &'a str,
+    pub(super) kind: &'a str,
+    pub(super) command_id: &'a str,
+    pub(super) unknown: UnknownId,
 }
 
 pub(super) fn client() -> Result<reqwest::Client, String> {
@@ -141,6 +151,7 @@ pub(super) async fn run_command(
                         token,
                         kind,
                         command_id: &command_id,
+                        unknown: UNKNOWN_ID,
                     };
                     await_result(&target, until).await
                 }
@@ -160,6 +171,19 @@ fn names_the_view_token(body: &[u8]) -> bool {
             .is_some_and(|message| message.contains("view token")),
         _ => false,
     }
+}
+
+fn forgotten(command_id: &str, body: &[u8]) -> String {
+    if names_the_view_token(body) {
+        return format!(
+            "the relay no longer knows this session, so the result of {command_id} is lost. \
+             The host may have ended the session or the relay may have restarted."
+        );
+    }
+    format!(
+        "the relay no longer knows command {command_id}, so its result is lost. \
+         The relay may have restarted. Check whether the command ran before running it again."
+    )
 }
 
 fn command_id_in(body: &[u8]) -> Option<String> {
@@ -192,20 +216,26 @@ async fn queue_and_await(
         token,
         kind,
         command_id: &command_id,
+        unknown: UNKNOWN_ID,
     };
     await_result(&target, until).await
 }
 
-async fn await_result(target: &Awaited<'_>, until: Instant) -> Result<(Vec<u8>, u16), String> {
+pub(super) async fn await_result(
+    target: &Awaited<'_>,
+    until: Instant,
+) -> Result<(Vec<u8>, u16), String> {
     let Awaited {
         relay,
         token,
         kind,
         command_id,
+        unknown,
     } = *target;
     let result_url = format!("{relay}/api/sessions/{token}/cmd/{command_id}");
     let deadline = until + REQUEST_GRACE;
     let http = client()?;
+    let mut unknown_since: Option<Instant> = None;
 
     while Instant::now() < until {
         let wait = remaining(until).min(LONGEST_POLL);
@@ -230,6 +260,7 @@ async fn await_result(target: &Awaited<'_>, until: Instant) -> Result<(Vec<u8>, 
 
         match status {
             200 => {
+                unknown_since = None;
                 if let Some(Value::Object(inner)) = got.get("payload") {
                     return Ok((reshape_result(inner, kind, command_id), 200));
                 }
@@ -237,7 +268,17 @@ async fn await_result(target: &Awaited<'_>, until: Instant) -> Result<(Vec<u8>, 
                     return Ok((raw, 200));
                 }
             }
-            404 => tokio::time::sleep(remaining(until).min(UNKNOWN_ID_PAUSE)).await,
+            404 => {
+                let since = *unknown_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= unknown.give_up_after {
+                    tracing::info!(
+                        "result lookup gave up id={command_id}: 404 for {:?}",
+                        since.elapsed()
+                    );
+                    return Err(forgotten(command_id, &raw));
+                }
+                tokio::time::sleep(remaining(until).min(unknown.pause)).await;
+            }
             other => return Ok((raw, other)),
         }
     }
