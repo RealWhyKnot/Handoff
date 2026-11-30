@@ -1,12 +1,31 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::consent::{Ledger, Request, system_prompt};
+use crate::consent::{Ledger, Prompt, Request};
 use crate::dispatch::{Ctx, HandlerError};
 
 static SESSION_LEDGER: LazyLock<Mutex<Arc<Ledger>>> =
-    LazyLock::new(|| Mutex::new(Arc::new(Ledger::new(system_prompt()))));
+    LazyLock::new(|| Mutex::new(Arc::new(Ledger::new(host_prompt()))));
 static DENY_ALL_RISKY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(test))]
+fn host_prompt() -> Prompt {
+    crate::consent::system_prompt()
+}
+
+#[cfg(test)]
+pub(crate) const NO_DIALOG_IN_TESTS: &str = "tests never show the approval dialog";
+
+#[cfg(test)]
+fn host_prompt() -> Prompt {
+    Arc::new(|_, _| {
+        Box::pin(async {
+            Err(crate::consent::ConsentError::Other(
+                NO_DIALOG_IN_TESTS.to_string(),
+            ))
+        })
+    })
+}
 
 fn session() -> std::sync::MutexGuard<'static, Arc<Ledger>> {
     SESSION_LEDGER
@@ -19,7 +38,7 @@ pub fn set_session_ledger(ledger: Arc<Ledger>) -> Arc<Ledger> {
 }
 
 pub fn reset_risk_consent() {
-    let ledger = Arc::new(Ledger::new(system_prompt()));
+    let ledger = Arc::new(Ledger::new(host_prompt()));
     if DENY_ALL_RISKY.load(Ordering::SeqCst) {
         ledger.deny_everything();
     }
@@ -175,6 +194,17 @@ mod tests {
         waiting.wait_for(|count| *count == 0).await.unwrap();
         asking.await.unwrap().unwrap();
         assert_eq!(ctx.consent_record.decision(), Decision::PromptAllowOnce);
+    }
+
+    #[tokio::test]
+    async fn tests_without_a_prompt_are_refused_without_a_window() {
+        let _guard = SessionGuard::new();
+        let ctx = Ctx::default();
+        let err = require_risk_consent(&ctx, "ps.exec", "Runs it.")
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, NO_DIALOG_IN_TESTS);
+        assert_eq!(ctx.consent_record.decision(), Decision::PromptDeny);
     }
 
     #[tokio::test]

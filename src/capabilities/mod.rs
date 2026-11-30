@@ -191,6 +191,7 @@ mod tests {
 
     #[test]
     fn new_read_only_kinds_carry_time_limits() {
+        let _guard = SessionGuard::new();
         let r = spec_router();
         for kind in [
             "print.list",
