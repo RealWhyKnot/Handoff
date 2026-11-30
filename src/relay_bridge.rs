@@ -77,6 +77,18 @@ impl Bridge {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn offline() -> Bridge {
+        Bridge {
+            inner: Arc::new(Inner::new(
+                "http://127.0.0.1:9",
+                "t",
+                KeepaliveTiming::default(),
+                None,
+            )),
+        }
+    }
+
     pub(super) fn current_conn(&self) -> Result<Arc<Conn>, RecvError> {
         self.inner
             .conn
