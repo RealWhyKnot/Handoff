@@ -14,8 +14,7 @@ pub const STDERR_CAP: usize = 512 << 10;
 pub const MAX_PROCESSES: usize = 4;
 const LINE_CAP: usize = 16 << 10;
 const MESSAGE_CAP: usize = 4 << 10;
-const BOOTSTRAP: &str = ". ([scriptblock]::Create((New-Object IO.StreamReader([Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false))).ReadToEnd()))";
-const STATUS_TAIL: &str = "\n\nif (-not $?) { exit 1 }\n";
+const BOOTSTRAP: &str = ". ([scriptblock]::Create((New-Object IO.StreamReader([Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false))).ReadToEnd())); exit 0";
 
 static PROCESSES: Semaphore = Semaphore::const_new(MAX_PROCESSES);
 
@@ -95,11 +94,8 @@ pub async fn run_pwsh_echo(
     else {
         return Err(spawn_failed(std::io::Error::other("pipes not captured")));
     };
-    let mut body = Vec::with_capacity(script.len() + STATUS_TAIL.len());
-    body.extend_from_slice(script.as_bytes());
-    body.extend_from_slice(STATUS_TAIL.as_bytes());
     let feed = async move {
-        let wrote = stdin.write_all(&body).await;
+        let wrote = stdin.write_all(script.as_bytes()).await;
         drop(stdin);
         wrote
     };
@@ -140,7 +136,7 @@ pub async fn run_pwsh_echo(
     if status.success() {
         return Ok(res);
     }
-    Err(failure_for(res, "no error output"))
+    Err(failure_for(res, ""))
 }
 
 async fn collect_lines<R: AsyncRead + Unpin>(
@@ -189,21 +185,45 @@ async fn collect_lines<R: AsyncRead + Unpin>(
     }
 }
 
+fn capped(message: &str) -> String {
+    match message.char_indices().nth(MESSAGE_CAP) {
+        Some((end, _)) => format!("{}...", &message[..end]),
+        None => message.to_string(),
+    }
+}
+
 fn failure_for(res: PwshResult, fallback: &str) -> Box<(PwshResult, Failure)> {
     let stderr_text = String::from_utf8_lossy(&res.stderr).into_owned();
     let msg = stderr_text.trim();
-    let msg = if msg.is_empty() { fallback } else { msg };
-    let msg = match msg.char_indices().nth(MESSAGE_CAP) {
-        Some((i, _)) => format!("{}...", &msg[..i]),
-        None => msg.to_string(),
+    let msg = capped(if msg.is_empty() { fallback } else { msg });
+    let message = if msg.is_empty() {
+        format!("powershell exited {}", res.exit_code)
+    } else {
+        format!("powershell exited {}: {msg}", res.exit_code)
     };
     let failure = Failure {
-        message: format!("powershell exited {}: {}", res.exit_code, msg),
+        message,
         exit_code: Some(res.exit_code),
         stdout: String::from_utf8_lossy(&res.stdout).into_owned(),
         stderr: stderr_text,
     };
     Box::new((res, failure))
+}
+
+fn error_without_output(res: &PwshResult) -> Option<Failure> {
+    if !res.stdout.trim_ascii().is_empty() || res.stderr.trim_ascii().is_empty() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&res.stderr).into_owned();
+    Some(Failure {
+        message: format!(
+            "powershell printed an error and no output: {}",
+            capped(stderr.trim())
+        ),
+        exit_code: Some(res.exit_code),
+        stdout: String::new(),
+        stderr,
+    })
 }
 
 #[must_use]
@@ -222,6 +242,9 @@ pub async fn run_pwsh(cancel: &CancellationToken, script: &str) -> Result<Vec<u8
     let res = run_pwsh_full(cancel, script)
         .await
         .map_err(|failed| failed.1)?;
+    if let Some(failure) = error_without_output(&res) {
+        return Err(failure);
+    }
     if res.stdout_truncated {
         return Err(Failure {
             message: format!(
@@ -321,6 +344,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const SLOT_AND_STARTUP: std::time::Duration = std::time::Duration::from_secs(120);
+
     #[test]
     fn single_quotes_are_doubled() {
         assert_eq!(ps_single_quote("it's"), "'it''s'");
@@ -382,30 +407,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exit_status_follows_the_last_statement() {
+    async fn exit_code_is_the_scripts_own() {
         if !cfg!(windows) {
             return;
         }
         let cancel = CancellationToken::new();
-        let err = run_pwsh(&cancel, "Get-Item 'C:\\handoff-missing-zz'")
+        let native = run_pwsh_full(&cancel, "Write-Output copied\ncmd.exe /c exit 1")
+            .await
+            .unwrap();
+        assert_eq!(native.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&native.stdout).trim(), "copied");
+
+        let quiet = run_pwsh_full(
+            &cancel,
+            "Write-Output a\nGet-Item 'C:\\handoff-missing-zz' -ErrorAction SilentlyContinue",
+        )
+        .await
+        .unwrap();
+        assert_eq!(quiet.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&quiet.stdout).trim(), "a");
+        assert_eq!(String::from_utf8_lossy(&quiet.stderr).trim(), "");
+
+        let reported = run_pwsh_full(&cancel, "Get-Item 'C:\\handoff-missing-zz'")
+            .await
+            .unwrap();
+        assert_eq!(reported.exit_code, 0);
+        assert!(String::from_utf8_lossy(&reported.stderr).contains("handoff-missing-zz"));
+
+        let explicit = run_pwsh_full(&cancel, "Write-Output partial\nexit 3")
             .await
             .unwrap_err();
-        assert_eq!(err.exit_code, Some(1));
+        assert_eq!(explicit.0.exit_code, 3);
+        assert_eq!(explicit.1.message, "powershell exited 3");
+        assert_eq!(explicit.1.exit_code, Some(3));
+        assert_eq!(explicit.1.stdout.trim(), "partial");
+
+        let thrown = run_pwsh_full(&cancel, "throw 'boom'").await.unwrap_err();
+        assert_eq!(thrown.0.exit_code, 1);
+        assert!(thrown.1.message.contains("boom"), "{}", thrown.1.message);
+    }
+
+    #[tokio::test]
+    async fn built_in_scripts_that_only_print_an_error_fail() {
+        if !cfg!(windows) {
+            return;
+        }
+        let err = run_pwsh(
+            &CancellationToken::new(),
+            "Get-Item 'C:\\handoff-missing-zz'",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.message
+                .starts_with("powershell printed an error and no output: "),
+            "{}",
+            err.message
+        );
         assert!(
             err.message.contains("handoff-missing-zz"),
             "{}",
             err.message
         );
-        let ok = run_pwsh(
-            &cancel,
-            "Write-Output a; Get-Item 'C:\\handoff-missing-zz' -ErrorAction SilentlyContinue; Write-Output b",
-        )
-        .await
-        .unwrap();
-        assert_eq!(String::from_utf8_lossy(&ok).trim(), "a\r\nb");
-        let err = run_pwsh(&cancel, "throw 'boom'").await.unwrap_err();
-        assert_eq!(err.exit_code, Some(1));
-        assert!(err.message.contains("boom"), "{}", err.message);
+        assert_eq!(err.exit_code, Some(0));
     }
 
     #[tokio::test]
@@ -577,17 +641,36 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_stops_the_script() {
-        if cfg!(windows) {
-            let cancel = CancellationToken::new();
-            let c = cancel.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                c.cancel();
-            });
-            let started = std::time::Instant::now();
-            let err = run_pwsh(&cancel, "Start-Sleep 30").await.unwrap_err();
-            assert!(started.elapsed().as_secs() < 20);
-            assert!(err.message.contains("powershell exited"), "{}", err.message);
+        if !cfg!(windows) {
+            return;
         }
+        let (said, mut lines) = tokio::sync::mpsc::unbounded_channel();
+        let progress: Progress = std::sync::Arc::new(move |line: String| {
+            let _ = said.send(line.trim().to_string());
+        });
+        let cancel = CancellationToken::new();
+        let running = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                run_pwsh_echo(
+                    &cancel,
+                    "Write-Output started\nStart-Sleep 120",
+                    Some(progress),
+                    Echo::Both,
+                )
+                .await
+            })
+        };
+        let first = tokio::time::timeout(SLOT_AND_STARTUP, lines.recv())
+            .await
+            .expect("the script started within 2 minutes");
+        assert_eq!(first.as_deref(), Some("started"));
+        cancel.cancel();
+        let failed = tokio::time::timeout(std::time::Duration::from_secs(30), running)
+            .await
+            .expect("cancelling stops the script within 30 s")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(failed.1.message, "powershell exited -1: cancelled");
     }
 }
