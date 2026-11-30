@@ -162,10 +162,17 @@ async fn system_prompt_impl(
     let thread = Arc::new(AtomicU32::new(0));
     let seen = Arc::clone(&thread);
     let shown = req.clone();
+    let withdrawn = cancel.clone();
     let mut task = tokio::task::spawn_blocking(move || {
         // SAFETY: GetCurrentThreadId takes no arguments and cannot fail.
         seen.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
-        dialog::show(&shown, &dialog::Options::default())
+        dialog::show(
+            &shown,
+            &dialog::Options {
+                withdrawn,
+                ..dialog::Options::default()
+            },
+        )
     });
     tokio::select! {
         joined = &mut task => {

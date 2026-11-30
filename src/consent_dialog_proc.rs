@@ -16,6 +16,7 @@ use super::dialog::WHITE;
 use super::dialog_layout::crlf;
 use super::dialog_layout::rect;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, DeleteObject, EndPaint, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
@@ -78,10 +79,29 @@ pub(super) struct State {
     pub(super) footer: Option<HWND>,
     pub(super) result: Option<i32>,
     pub(super) timed_out: bool,
+    pub(super) withdrawn: CancellationToken,
+    pub(super) was_withdrawn: bool,
     pub(super) done: bool,
     pub(super) white: HBRUSH,
     pub(super) band: HBRUSH,
     pub(super) line: HBRUSH,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Tick {
+    Withdrawn,
+    TimedOut,
+    Left(Duration),
+}
+
+pub(super) fn tick(withdrawn: bool, timeout: Duration, elapsed: Duration) -> Tick {
+    if withdrawn {
+        return Tick::Withdrawn;
+    }
+    match timeout.checked_sub(elapsed).filter(|left| !left.is_zero()) {
+        None => Tick::TimedOut,
+        Some(left) => Tick::Left(left),
+    }
 }
 
 impl Drop for State {
@@ -200,16 +220,20 @@ pub(super) unsafe extern "system" fn proc_(
             LRESULT(0)
         }
         WM_TIMER => {
-            match st
-                .timeout
-                .checked_sub(st.started.elapsed())
-                .filter(|d| !d.is_zero())
-            {
-                None => {
+            match tick(
+                st.withdrawn.is_cancelled(),
+                st.timeout,
+                st.started.elapsed(),
+            ) {
+                Tick::Withdrawn => {
+                    st.was_withdrawn = true;
+                    finish(hwnd, st, ID_NO);
+                }
+                Tick::TimedOut => {
                     st.timed_out = true;
                     finish(hwnd, st, ID_NO);
                 }
-                Some(left) => {
+                Tick::Left(left) => {
                     let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
                     if secs != st.shown_secs {
                         st.shown_secs = secs;
@@ -305,5 +329,30 @@ fn finish(hwnd: HWND, st: &mut State, id: i32) {
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER);
         let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_withdrawn_ask_closes_before_the_countdown_ends() {
+        assert_eq!(
+            tick(true, Duration::from_secs(120), Duration::from_secs(5)),
+            Tick::Withdrawn
+        );
+    }
+
+    #[test]
+    fn the_countdown_runs_out_when_nobody_answers() {
+        assert_eq!(
+            tick(false, Duration::from_secs(120), Duration::from_secs(120)),
+            Tick::TimedOut
+        );
+        assert_eq!(
+            tick(false, Duration::from_secs(120), Duration::from_secs(45)),
+            Tick::Left(Duration::from_secs(75))
+        );
     }
 }

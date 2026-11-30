@@ -350,6 +350,7 @@ async fn recv_step(
             }
             tracing::info!("recv ended sid={sid} err={err}; reconnecting");
             console::line(&paint(Tone::Yellow, LOST));
+            jobs.stop_for_lost_connection();
             return reconnect_bridge(cancel, sid, bridge, backoff).await;
         }
     };
@@ -426,6 +427,8 @@ mod tests {
     use crate::cmd::new_progress::split_at_chars;
     use crate::cmd::new_progress::truncate_at_char;
     use crate::consent_policy::Decision;
+    use crate::dispatch::handler;
+    use serde_json::{Map, Value};
 
     #[test]
     fn audit_decision_follows_what_happened_to_this_command() {
@@ -509,5 +512,50 @@ mod tests {
         assert!(!sleep_cancel(&token, Duration::from_secs(30)).await);
         let fresh = CancellationToken::new();
         assert!(sleep_cancel(&fresh, Duration::from_millis(5)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_connection_stops_running_commands() {
+        let mut router = Router::new();
+        router.register(
+            "test.wait",
+            handler(|_, _| async {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(Value::Null)
+            }),
+        );
+        let bridge = Bridge::offline();
+        let jobs = Jobs::new(
+            CancellationToken::new(),
+            "s_test".to_string(),
+            Arc::new(router),
+            bridge.clone(),
+            None,
+            Arc::new(Board::new("http://x/v/n1_a", false)),
+        );
+        let cmd = relay::Command {
+            id: "c_waiting".to_string(),
+            kind: "test.wait".to_string(),
+            timeout_ms: 0,
+            extras: Map::new(),
+        };
+        jobs.start(cmd, 1);
+        assert_eq!(jobs.active_count(), 1);
+        let session = CancellationToken::new();
+        let stepping = tokio::spawn({
+            let session = session.clone();
+            let jobs = jobs.clone();
+            async move {
+                let mut backoff = ReconnectBackoff::new();
+                recv_step(&session, "s_test", &bridge, &mut backoff, &jobs).await
+            }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while jobs.active_count() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(jobs.active_count(), 0);
+        session.cancel();
+        assert!(!stepping.await.unwrap());
     }
 }

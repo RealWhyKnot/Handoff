@@ -5,6 +5,7 @@ use super::dialog_layout::rect;
 use super::dialog_proc::State;
 use super::dialog_proc::proc_;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::CreateSolidBrush;
@@ -52,6 +53,7 @@ pub struct Options {
     pub timeout: Duration,
     pub area: Option<Area>,
     pub dpi: Option<i32>,
+    pub withdrawn: CancellationToken,
 }
 
 impl Default for Options {
@@ -61,6 +63,7 @@ impl Default for Options {
             timeout: PROMPT_TIMEOUT,
             area: None,
             dpi: None,
+            withdrawn: CancellationToken::new(),
         }
     }
 }
@@ -88,6 +91,9 @@ fn pump(hwnd: HWND, st: *const State) {
 }
 
 pub fn show(req: &Request, opts: &Options) -> Result<Answer, ConsentError> {
+    if opts.withdrawn.is_cancelled() {
+        return Err(ConsentError::Cancelled);
+    }
     let f = Fonts::new(opts.dpi);
     let area = opts.area.unwrap_or_else(work_area);
     let lay = layout(&f, req, area, opts.timeout);
@@ -115,6 +121,8 @@ pub fn show(req: &Request, opts: &Options) -> Result<Answer, ConsentError> {
         footer: None,
         result: None,
         timed_out: false,
+        withdrawn: opts.withdrawn.clone(),
+        was_withdrawn: false,
         done: false,
         white,
         band,
@@ -182,6 +190,9 @@ pub fn show(req: &Request, opts: &Options) -> Result<Answer, ConsentError> {
     }
     // SAFETY: st came from Box::into_raw above and the window that used it is destroyed.
     let st = unsafe { Box::from_raw(st) };
+    if st.was_withdrawn {
+        return Err(ConsentError::Cancelled);
+    }
     if st.timed_out {
         return Err(ConsentError::TimedOut);
     }
