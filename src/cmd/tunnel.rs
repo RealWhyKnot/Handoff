@@ -247,10 +247,9 @@ mod tests {
 
     #[test]
     fn bind_binds_requested_port_when_free() {
-        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        let listener = bind_local_listener(port, true).unwrap();
+        let (port, listener) = (20_000..21_000)
+            .find_map(|port| Some((port, bind_local_listener(port, true).ok()?)))
+            .expect("one port in 20000-20999 is free");
         assert_eq!(listener.local_addr().unwrap().port(), port);
     }
 
