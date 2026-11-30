@@ -77,7 +77,7 @@ type Gate = (Decision, Result<(), ConsentError>);
 fn step_for(picked: &Result<Option<Term>, ConsentError>) -> Step {
     match picked {
         Ok(Some(term)) => Step::Allowed(*term),
-        Ok(None) | Err(ConsentError::Denied) => Step::Denied,
+        Ok(None) | Err(ConsentError::Denied | ConsentError::AutoDeclined { .. }) => Step::Denied,
         Err(ConsentError::TimedOut) => Step::TimedOut,
         Err(ConsentError::Cancelled) => Step::Withdrawn,
         Err(ConsentError::Other(msg)) => Step::Failed(msg.clone()),
@@ -160,8 +160,8 @@ impl Ledger {
                 st.grants.insert(category, grant);
             }
             Ok(None) => {
-                let until = st.now() + DENY_BACKOFF;
-                st.denied.insert(category, until);
+                let refused_at = st.now();
+                st.denied.insert(category, refused_at);
             }
         }
     }
@@ -207,9 +207,14 @@ impl Ledger {
                         _ => return (Decision::GrantCached, Ok(())),
                     }
                 }
-                if let Some(until) = st.denied.get(&category).copied() {
+                if let Some(refused_at) = st.denied.get(&category).copied() {
+                    let until = refused_at + DENY_BACKOFF;
                     if now < until {
-                        return (Decision::PromptDeny, Err(ConsentError::Denied));
+                        let declined = ConsentError::AutoDeclined {
+                            ago: now - refused_at,
+                            asks_again_in: until - now,
+                        };
+                        return (Decision::PromptDeny, Err(declined));
                     }
                     st.denied.remove(&category);
                 }

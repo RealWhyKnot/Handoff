@@ -258,12 +258,13 @@ pub fn ending_for(out: &Outcome, stopped: bool) -> Ending {
 
 #[must_use]
 pub fn is_refusal(error: &str) -> bool {
-    [
-        ConsentError::Denied.to_string(),
-        ConsentError::TimedOut.to_string(),
-    ]
-    .iter()
-    .any(|t| error == t)
+    error.starts_with(consent::AUTO_DECLINED)
+        || [
+            ConsentError::Denied.to_string(),
+            ConsentError::TimedOut.to_string(),
+        ]
+        .iter()
+        .any(|t| error == t)
 }
 
 fn result_parts(out: &Outcome, ending: Ending, read_only: bool) -> (String, Tone, Option<Tone>) {
@@ -277,6 +278,8 @@ fn result_parts(out: &Outcome, ending: Ending, read_only: bool) -> (String, Tone
                 "Not allowed. This session can only look, not make changes."
             } else if out.error == ConsentError::TimedOut.to_string() {
                 "Not allowed, because nobody answered."
+            } else if out.error.starts_with(consent::AUTO_DECLINED) {
+                "Not allowed, because you said no to this less than a minute ago."
             } else {
                 "Not allowed, because you said no."
             };
@@ -688,6 +691,14 @@ mod tests {
         assert_eq!(b.settle_viewers(third), None);
     }
 
+    fn auto_declined() -> String {
+        ConsentError::AutoDeclined {
+            ago: Duration::from_secs(5),
+            asks_again_in: Duration::from_secs(55),
+        }
+        .to_string()
+    }
+
     #[test]
     fn refusals_are_told_apart_from_failures() {
         let refused = Outcome {
@@ -704,7 +715,13 @@ mod tests {
             ok: true,
             ..Outcome::default()
         };
+        let held_back = Outcome {
+            ok: false,
+            error: auto_declined(),
+            ..Outcome::default()
+        };
         assert_eq!(ending_for(&refused, false), Ending::Refused);
+        assert_eq!(ending_for(&held_back, false), Ending::Refused);
         assert_eq!(ending_for(&failed, false), Ending::Failed);
         assert_eq!(ending_for(&failed, true), Ending::Stopped);
         assert_eq!(ending_for(&worked, true), Ending::Done);
@@ -731,6 +748,11 @@ mod tests {
         assert_eq!(
             result_line(&out, Ending::Refused, false, ""),
             "Not allowed, because you said no."
+        );
+        out.error = auto_declined();
+        assert_eq!(
+            result_line(&out, Ending::Refused, false, ""),
+            "Not allowed, because you said no to this less than a minute ago."
         );
         assert_eq!(
             result_line(&out, Ending::Failed, false, "file not found"),

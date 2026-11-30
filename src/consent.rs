@@ -44,15 +44,31 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsentError {
     Denied,
+    AutoDeclined {
+        ago: Duration,
+        asks_again_in: Duration,
+    },
     Cancelled,
     TimedOut,
     Other(String),
+}
+
+pub const AUTO_DECLINED: &str = "auto-declined because the host said no";
+
+fn whole_seconds_up(duration: Duration) -> u64 {
+    duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
 }
 
 impl fmt::Display for ConsentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConsentError::Denied => f.write_str("the host declined this request"),
+            ConsentError::AutoDeclined { ago, asks_again_in } => write!(
+                f,
+                "{AUTO_DECLINED} to this kind of request {}s ago; Handoff will ask again in {}s",
+                ago.as_secs(),
+                whole_seconds_up(*asks_again_in)
+            ),
             ConsentError::Cancelled => {
                 f.write_str("the request was cancelled before anyone answered")
             }
@@ -272,9 +288,14 @@ mod tests {
             l.require(&tok(), req("fs.delete")).await.1,
             Err(ConsentError::Denied)
         );
+        l.advance(Duration::from_secs(12));
+        let (decision, res) = l.require(&tok(), req("fs.delete")).await;
+        assert_eq!(decision, Decision::PromptDeny);
+        assert!(matches!(res, Err(ConsentError::AutoDeclined { .. })));
         assert_eq!(
-            l.require(&tok(), req("fs.delete")).await.1,
-            Err(ConsentError::Denied)
+            res.unwrap_err().to_string(),
+            "auto-declined because the host said no to this kind of request 12s ago; \
+             Handoff will ask again in 48s"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
