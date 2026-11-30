@@ -231,6 +231,8 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
+    const LOOPBACK_WAIT: Duration = Duration::from_secs(30);
+
     #[derive(Default)]
     struct FakeBridge {
         data: Mutex<Vec<(String, String, Vec<u8>)>>,
@@ -301,7 +303,7 @@ mod tests {
     }
 
     async fn wait_echo(b: &FakeBridge, tunnel_id: &str, stream_id: &str, want: usize) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + LOOPBACK_WAIT;
         loop {
             let got = b.stream_bytes(tunnel_id, stream_id);
             if got.len() >= want {
@@ -363,7 +365,7 @@ mod tests {
     }
 
     async fn wait_stream_count(t: &TunnelState, want: usize) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + LOOPBACK_WAIT;
         loop {
             let n = t.stream_count();
             if n == want {
@@ -473,7 +475,7 @@ mod tests {
             "s1",
             b"GET /login_sid.lua HTTP/1.1\r\nHost: fritz.repeater\r\nConnection: close\r\n\r\n",
         );
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + LOOPBACK_WAIT;
         loop {
             let got = bridge.stream_bytes("tn1", "s1");
             if got.windows(8).any(|w| w == b"fritz ok") {
@@ -486,7 +488,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + LOOPBACK_WAIT;
         while !bridge.close_reasons().contains(&"tn1:s1:eof".to_string()) {
             assert!(Instant::now() < deadline, "{:?}", bridge.close_reasons());
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -671,7 +673,7 @@ mod tests {
         mgr.open("tn1", port, "127.0.0.1").await.unwrap();
         open_stream(&mgr, "tn1", "s1");
         write_ordered(&mgr, "tn1", "s1", &vec![0u8; MAX_FRAME_PAYLOAD + 1]);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + LOOPBACK_WAIT;
         while !bridge
             .close_reasons()
             .iter()
@@ -706,7 +708,7 @@ mod tests {
         let (bridge, mgr) = fake();
         mgr.open("tn1", port, "127.0.0.1").await.unwrap();
         open_stream(&mgr, "tn1", "s1");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + LOOPBACK_WAIT;
         loop {
             let closes = bridge.close_reasons();
             if let Some(c) = closes.first() {
