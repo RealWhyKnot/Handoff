@@ -21,6 +21,7 @@ const BOOTSTRAP: &str = concat!(
     "$OutputEncoding = New-Object Text.UTF8Encoding $false; ",
     ". ([scriptblock]::Create((New-Object IO.StreamReader(",
     "[Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false))).ReadToEnd())); ",
+    "if (-not $?) { exit 1 }; ",
     "if ($null -ne $LASTEXITCODE -and $env:HANDOFF_NATIVE_EXIT_FILE) { try { ",
     "[IO.File]::WriteAllText($env:HANDOFF_NATIVE_EXIT_FILE, [string]$LASTEXITCODE) ",
     "} catch {} }; ",
@@ -509,6 +510,19 @@ mod tests {
         let thrown = run_pwsh_full(&cancel, "throw 'boom'").await.unwrap_err();
         assert_eq!(thrown.0.exit_code, 1);
         assert!(thrown.1.message.contains("boom"), "{}", thrown.1.message);
+
+        let unparsed = run_pwsh_full(&cancel, "if (").await.unwrap_err();
+        assert_eq!(unparsed.0.exit_code, 1);
+        assert_eq!(unparsed.1.exit_code, Some(1));
+
+        let half_written = run_pwsh_full(&cancel, "Write-Output a; if (")
+            .await
+            .unwrap_err();
+        assert_eq!(half_written.0.exit_code, 1);
+        assert_eq!(String::from_utf8_lossy(&half_written.0.stdout).trim(), "");
+
+        let parse_failed = run_pwsh_full(&cancel, "[int]::Parse('x')").await.unwrap();
+        assert_eq!(parse_failed.exit_code, 0);
     }
 
     #[tokio::test]
