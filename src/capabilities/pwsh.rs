@@ -19,14 +19,16 @@ const MESSAGE_CAP: usize = 4 << 10;
 const BOOTSTRAP: &str = concat!(
     "try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}; ",
     "$OutputEncoding = New-Object Text.UTF8Encoding $false; ",
-    "Set-Variable -Name HandoffNativeExitFile -Option Constant ",
+    "Set-Variable -Name __HandoffNativeExitFile -Option Constant ",
     "-Value $env:HANDOFF_NATIVE_EXIT_FILE; ",
     "Remove-Item Env:HANDOFF_NATIVE_EXIT_FILE -ErrorAction SilentlyContinue; ",
     ". ([scriptblock]::Create((New-Object IO.StreamReader(",
     "[Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false))).ReadToEnd())); ",
     "if (-not $?) { exit 1 }; ",
-    "if ($null -ne $LASTEXITCODE -and $HandoffNativeExitFile) { try { ",
-    "[IO.File]::WriteAllText($HandoffNativeExitFile, [string]$LASTEXITCODE) ",
+    "$__HandoffNativeExit = Get-Variable -Name LASTEXITCODE -Scope Global -ValueOnly ",
+    "-ErrorAction Ignore; ",
+    "if ($null -ne $__HandoffNativeExit -and $__HandoffNativeExitFile) { try { ",
+    "[IO.File]::WriteAllText($__HandoffNativeExitFile, [string]$__HandoffNativeExit) ",
     "} catch {} }; ",
     "exit 0"
 );
@@ -526,6 +528,65 @@ mod tests {
 
         let parse_failed = run_pwsh_full(&cancel, "[int]::Parse('x')").await.unwrap();
         assert_eq!(parse_failed.exit_code, 0);
+    }
+
+    #[tokio::test]
+    async fn strict_mode_scripts_finish_cleanly() {
+        if !cfg!(windows) {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let strict = "Set-StrictMode -Version Latest\n$ErrorActionPreference = 'Stop'\n";
+        for script in [strict.to_string(), format!("{strict}'ok'")] {
+            let res = run_pwsh_full(&cancel, &script).await.unwrap();
+            assert_eq!(res.exit_code, 0, "{script}");
+            assert_eq!(String::from_utf8_lossy(&res.stderr), "", "{script}");
+            assert_eq!(res.native_exit_code, None, "{script}");
+        }
+
+        let printed = run_pwsh_full(&cancel, "Set-StrictMode -Version Latest\n'ok'")
+            .await
+            .unwrap();
+        assert_eq!(printed.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&printed.stdout).trim(), "ok");
+        assert_eq!(String::from_utf8_lossy(&printed.stderr), "");
+        assert_eq!(printed.native_exit_code, None);
+
+        let silent = run_pwsh(&cancel, "Set-StrictMode -Version Latest")
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&silent), "");
+
+        let native = run_pwsh_full(&cancel, "Set-StrictMode -Version Latest\ncmd /c exit 3")
+            .await
+            .unwrap();
+        assert_eq!(native.exit_code, 0);
+        assert_eq!(native.native_exit_code, Some(3));
+
+        let assigned = run_pwsh_full(&cancel, &format!("{strict}$LASTEXITCODE = 6"))
+            .await
+            .unwrap();
+        assert_eq!(assigned.exit_code, 0);
+        assert_eq!(assigned.native_exit_code, Some(6));
+    }
+
+    #[tokio::test]
+    async fn scripts_can_use_common_variable_names() {
+        if !cfg!(windows) {
+            return;
+        }
+        let script = concat!(
+            "$ErrorActionPreference = 'Stop'\n",
+            "$HandoffNativeExitFile = 'x'\n",
+            "$HandoffNativeExit = 'y'\n",
+            "$HandoffNativeExitFile + $HandoffNativeExit",
+        );
+        let res = run_pwsh_full(&CancellationToken::new(), script)
+            .await
+            .unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&res.stdout).trim(), "xy");
+        assert_eq!(String::from_utf8_lossy(&res.stderr), "");
     }
 
     #[tokio::test]
