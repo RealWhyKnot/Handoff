@@ -20,6 +20,7 @@ use crate::util;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_TIMEOUT: i32 = 3;
 pub const EXIT_FAILED: i32 = 4;
+const RELAY_EXPIRY_GRACE: Duration = Duration::from_secs(20);
 
 const EXEC_FLAGS: [Def; 5] = [
     Def::list("arg", "command argument as key=value (repeatable)"),
@@ -105,7 +106,7 @@ pub fn exec(args: &[String]) -> i32 {
         &token,
         &payload,
         timeout,
-        started + timeout + PROMPT_TIMEOUT,
+        started + result_wait(timeout),
     ));
     let (body, status) = match result {
         Ok(v) => v,
@@ -133,6 +134,10 @@ pub fn exec(args: &[String]) -> i32 {
 
     let waited = Duration::from_secs(started.elapsed().as_secs());
     report(status, &reply, opts.json, waited)
+}
+
+fn result_wait(timeout: Duration) -> Duration {
+    timeout + PROMPT_TIMEOUT + RELAY_EXPIRY_GRACE
 }
 
 fn report(status: u16, reply: &Reply, json: bool, waited: Duration) -> i32 {
@@ -401,6 +406,14 @@ mod tests {
         assert_eq!(posted["timeout_ms"], json!(5000));
         let id = posted["id"].as_str().unwrap();
         assert!(id.starts_with("c_") && id.len() == 18, "{id}");
+    }
+
+    #[test]
+    fn the_wait_outlasts_the_relays_deadline() {
+        let timeout = Duration::from_secs(30);
+        let relay_deadline = timeout + PROMPT_TIMEOUT + Duration::from_secs(10);
+        assert!(result_wait(timeout) > relay_deadline);
+        assert_eq!(result_wait(timeout), Duration::from_secs(170));
     }
 
     #[test]
