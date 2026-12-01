@@ -25,8 +25,8 @@ const BOOTSTRAP: &str = concat!(
     ". ([scriptblock]::Create((New-Object IO.StreamReader(",
     "[Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false))).ReadToEnd())); ",
     "if (-not $?) { exit 1 }; ",
-    "$__HandoffNativeExit = Get-Variable -Name LASTEXITCODE -Scope Global -ValueOnly ",
-    "-ErrorAction Ignore; ",
+    "$__HandoffNativeExit = Microsoft.PowerShell.Utility\\Get-Variable ",
+    "-Name LASTEXITCODE -Scope Global -ValueOnly -ErrorAction Ignore; ",
     "if ($null -ne $__HandoffNativeExit -and $__HandoffNativeExitFile) { try { ",
     "[IO.File]::WriteAllText($__HandoffNativeExitFile, [string]$__HandoffNativeExit) ",
     "} catch {} }; ",
@@ -183,7 +183,7 @@ pub async fn run_pwsh_echo(
     let status = status.map_err(spawn_failed)?;
     let (stdout, stdout_truncated) = out.map_err(spawn_failed)?;
     let (stderr, stderr_truncated) = err.map_err(spawn_failed)?;
-    let res = PwshResult {
+    let result = PwshResult {
         stdout,
         stderr,
         exit_code: status.code().map_or(-1, i64::from),
@@ -192,15 +192,15 @@ pub async fn run_pwsh_echo(
         stderr_truncated,
     };
     if let Err(e) = stdin_write
-        && res.stderr.is_empty()
+        && result.stderr.is_empty()
     {
         let msg = format!("could not send the script to powershell: {e}");
-        return Err(failure_for(res, &msg));
+        return Err(failure_for(result, &msg));
     }
     if status.success() {
-        return Ok(res);
+        return Ok(result);
     }
-    Err(failure_for(res, ""))
+    Err(failure_for(result, ""))
 }
 
 async fn collect_lines<R: AsyncRead + Unpin>(
@@ -256,45 +256,45 @@ fn capped(message: &str) -> String {
     }
 }
 
-fn failure_for(res: PwshResult, fallback: &str) -> Box<(PwshResult, Failure)> {
-    let stderr_text = String::from_utf8_lossy(&res.stderr).into_owned();
+fn failure_for(result: PwshResult, fallback: &str) -> Box<(PwshResult, Failure)> {
+    let stderr_text = String::from_utf8_lossy(&result.stderr).into_owned();
     let msg = stderr_text.trim();
     let msg = capped(if msg.is_empty() { fallback } else { msg });
     let message = if msg.is_empty() {
-        format!("powershell exited {}", res.exit_code)
+        format!("powershell exited {}", result.exit_code)
     } else {
-        format!("powershell exited {}: {msg}", res.exit_code)
+        format!("powershell exited {}: {msg}", result.exit_code)
     };
     let failure = Failure {
         message,
-        exit_code: Some(res.exit_code),
-        stdout: String::from_utf8_lossy(&res.stdout).into_owned(),
+        exit_code: Some(result.exit_code),
+        stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
         stderr: stderr_text,
     };
-    Box::new((res, failure))
+    Box::new((result, failure))
 }
 
-fn error_without_output(res: &PwshResult) -> Option<Failure> {
-    if !res.stdout.trim_ascii().is_empty() || res.stderr.trim_ascii().is_empty() {
+fn error_without_output(result: &PwshResult) -> Option<Failure> {
+    if !result.stdout.trim_ascii().is_empty() || result.stderr.trim_ascii().is_empty() {
         return None;
     }
-    let stderr = String::from_utf8_lossy(&res.stderr).into_owned();
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
     Some(Failure {
         message: format!(
             "powershell printed an error and no output: {}",
             capped(stderr.trim())
         ),
-        exit_code: Some(res.exit_code),
+        exit_code: Some(result.exit_code),
         stdout: String::new(),
         stderr,
     })
 }
 
 #[must_use]
-pub fn truncation_note(res: &PwshResult) -> Option<String> {
+pub fn truncation_note(result: &PwshResult) -> Option<String> {
     let out = format!("output was cut off at {} MiB", STDOUT_CAP >> 20);
     let err = format!("error output was cut off at {} KiB", STDERR_CAP >> 10);
-    match (res.stdout_truncated, res.stderr_truncated) {
+    match (result.stdout_truncated, result.stderr_truncated) {
         (false, false) => None,
         (true, false) => Some(out),
         (false, true) => Some(err),
@@ -303,23 +303,23 @@ pub fn truncation_note(res: &PwshResult) -> Option<String> {
 }
 
 pub async fn run_pwsh(cancel: &CancellationToken, script: &str) -> Result<Vec<u8>, Failure> {
-    let res = run_pwsh_full(cancel, script)
+    let result = run_pwsh_full(cancel, script)
         .await
         .map_err(|failed| failed.1)?;
-    if let Some(failure) = error_without_output(&res) {
+    if let Some(failure) = error_without_output(&result) {
         return Err(failure);
     }
-    if res.stdout_truncated {
+    if result.stdout_truncated {
         return Err(Failure {
             message: format!(
                 "powershell printed more than {} MiB, so its output was cut off",
                 STDOUT_CAP >> 20
             ),
-            exit_code: Some(res.exit_code),
+            exit_code: Some(result.exit_code),
             ..Failure::default()
         });
     }
-    Ok(res.stdout)
+    Ok(result.stdout)
 }
 
 pub async fn run_pwsh_json(cancel: &CancellationToken, script: &str) -> Result<Value, Failure> {
@@ -537,20 +537,25 @@ mod tests {
         }
         let cancel = CancellationToken::new();
         let strict = "Set-StrictMode -Version Latest\n$ErrorActionPreference = 'Stop'\n";
-        for script in [strict.to_string(), format!("{strict}'ok'")] {
-            let res = run_pwsh_full(&cancel, &script).await.unwrap();
-            assert_eq!(res.exit_code, 0, "{script}");
-            assert_eq!(String::from_utf8_lossy(&res.stderr), "", "{script}");
-            assert_eq!(res.native_exit_code, None, "{script}");
+        let cases = [
+            (strict.to_string(), ""),
+            (format!("{strict}'ok'"), "ok"),
+            (
+                format!("{strict}cmd /c exit 3\nRemove-Variable LASTEXITCODE -Scope Global"),
+                "",
+            ),
+        ];
+        for (script, expected_stdout) in cases {
+            let result = run_pwsh_full(&cancel, &script).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{script}");
+            assert_eq!(
+                String::from_utf8_lossy(&result.stdout).trim(),
+                expected_stdout,
+                "{script}"
+            );
+            assert_eq!(String::from_utf8_lossy(&result.stderr), "", "{script}");
+            assert_eq!(result.native_exit_code, None, "{script}");
         }
-
-        let printed = run_pwsh_full(&cancel, "Set-StrictMode -Version Latest\n'ok'")
-            .await
-            .unwrap();
-        assert_eq!(printed.exit_code, 0);
-        assert_eq!(String::from_utf8_lossy(&printed.stdout).trim(), "ok");
-        assert_eq!(String::from_utf8_lossy(&printed.stderr), "");
-        assert_eq!(printed.native_exit_code, None);
 
         let silent = run_pwsh(&cancel, "Set-StrictMode -Version Latest")
             .await
@@ -571,6 +576,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exit_code_read_ignores_user_get_variable() {
+        if !cfg!(windows) {
+            return;
+        }
+        let script = "function Get-Variable { 'hijacked' }\ncmd /c exit 4";
+        let result = run_pwsh_full(&CancellationToken::new(), script)
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.native_exit_code, Some(4));
+    }
+
+    #[tokio::test]
     async fn scripts_can_use_common_variable_names() {
         if !cfg!(windows) {
             return;
@@ -581,12 +599,12 @@ mod tests {
             "$HandoffNativeExit = 'y'\n",
             "$HandoffNativeExitFile + $HandoffNativeExit",
         );
-        let res = run_pwsh_full(&CancellationToken::new(), script)
+        let result = run_pwsh_full(&CancellationToken::new(), script)
             .await
             .unwrap();
-        assert_eq!(res.exit_code, 0);
-        assert_eq!(String::from_utf8_lossy(&res.stdout).trim(), "xy");
-        assert_eq!(String::from_utf8_lossy(&res.stderr), "");
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "xy");
+        assert_eq!(String::from_utf8_lossy(&result.stderr), "");
     }
 
     #[tokio::test]
@@ -599,14 +617,14 @@ mod tests {
             "Write-Output \"[$env:HANDOFF_NATIVE_EXIT_FILE]\"\n",
             "cmd.exe /c exit 4",
         );
-        let res = run_pwsh_full(&CancellationToken::new(), script)
+        let result = run_pwsh_full(&CancellationToken::new(), script)
             .await
             .unwrap();
-        let stdout = String::from_utf8_lossy(&res.stdout);
+        let stdout = String::from_utf8_lossy(&result.stdout);
         let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
         assert_eq!(lines, ["[%HANDOFF_NATIVE_EXIT_FILE%]", "[]"]);
-        assert_eq!(res.exit_code, 0);
-        assert_eq!(res.native_exit_code, Some(4));
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.native_exit_code, Some(4));
     }
 
     #[tokio::test]
@@ -645,14 +663,14 @@ mod tests {
             "Write-Output '{german}'\nWrite-Output '{russian}'\n\
              [Console]::Error.WriteLine('{russian} {german}')"
         );
-        let res = run_pwsh_full(&CancellationToken::new(), &script)
+        let result = run_pwsh_full(&CancellationToken::new(), &script)
             .await
             .unwrap();
-        let stdout = String::from_utf8(res.stdout).unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
         let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
         assert_eq!(lines, [german, russian]);
         assert_eq!(
-            String::from_utf8(res.stderr).unwrap().trim(),
+            String::from_utf8(result.stderr).unwrap().trim(),
             format!("{russian} {german}")
         );
     }
@@ -706,12 +724,12 @@ mod tests {
         }
         let cancel = CancellationToken::new();
         let script = "$chunk = 'x' * 1MB\n1..5 | ForEach-Object { [Console]::Out.Write($chunk) }";
-        let res = run_pwsh_full(&cancel, script).await.unwrap();
-        assert_eq!(res.stdout.len(), STDOUT_CAP);
-        assert!(res.stdout_truncated);
-        assert!(!res.stderr_truncated);
+        let result = run_pwsh_full(&cancel, script).await.unwrap();
+        assert_eq!(result.stdout.len(), STDOUT_CAP);
+        assert!(result.stdout_truncated);
+        assert!(!result.stderr_truncated);
         assert_eq!(
-            truncation_note(&res).unwrap(),
+            truncation_note(&result).unwrap(),
             "output was cut off at 4 MiB"
         );
         let err = run_pwsh(&cancel, script).await.unwrap_err();
@@ -792,7 +810,7 @@ mod tests {
     async fn echo_reports_each_line_and_keeps_the_full_output() {
         let script = "'one'; [Console]::Error.WriteLine('two'); 'three'";
         let (progress, seen) = recorder();
-        let res = run_pwsh_echo(
+        let result = run_pwsh_echo(
             &CancellationToken::new(),
             script,
             Some(progress),
@@ -801,7 +819,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(trimmed(&seen), vec!["two"]);
-        assert_eq!(String::from_utf8_lossy(&res.stdout).trim(), "one\r\nthree");
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout).trim(),
+            "one\r\nthree"
+        );
 
         let (progress, seen) = recorder();
         run_pwsh_echo(
