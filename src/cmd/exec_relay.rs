@@ -19,11 +19,11 @@ pub(super) struct UnknownId {
     pub(super) give_up_after: Duration,
 }
 
-pub(super) struct Awaited<'a> {
-    pub(super) relay: &'a str,
-    pub(super) token: &'a str,
-    pub(super) kind: &'a str,
-    pub(super) command_id: &'a str,
+pub(super) struct Awaited<'call> {
+    pub(super) relay: &'call str,
+    pub(super) token: &'call str,
+    pub(super) kind: &'call str,
+    pub(super) command_id: &'call str,
     pub(super) unknown: UnknownId,
 }
 

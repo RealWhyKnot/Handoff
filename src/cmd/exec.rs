@@ -446,21 +446,30 @@ mod tests {
             if path.ends_with("/run") {
                 return (
                     202,
-                    r#"{"command_id":"c_slow","kind":"ps.exec","status":"pending","ok":false,"result_url":"/api/sessions/n1_token/cmd/c_slow"}"#
-                        .into(),
+                    concat!(
+                        r#"{"command_id":"c_slow","kind":"ps.exec","status":"pending","ok":false,"#,
+                        r#""result_url":"/api/sessions/n1_token/cmd/c_slow"}"#,
+                    )
+                    .into(),
                 );
             }
             if polls2.fetch_add(1, Ordering::SeqCst) == 0 {
                 return (
                     200,
-                    r#"{"id":"c_slow","status":"pending","result_url":"/api/sessions/n1_token/cmd/c_slow"}"#
-                        .into(),
+                    concat!(
+                        r#"{"id":"c_slow","status":"pending","#,
+                        r#""result_url":"/api/sessions/n1_token/cmd/c_slow"}"#,
+                    )
+                    .into(),
                 );
             }
             (
                 200,
-                r#"{"id":"c_slow","status":"ok","payload":{"id":"c_slow","ok":true,"result":"done","ignored":["size"]}}"#
-                    .into(),
+                concat!(
+                    r#"{"id":"c_slow","status":"ok","payload":{"id":"c_slow","ok":true,"#,
+                    r#""result":"done","ignored":["size"]}}"#,
+                )
+                .into(),
             )
         }));
         let code = exec(&strs(&["--relay", &relay, "--json", "n1_token", "ps.exec"]));

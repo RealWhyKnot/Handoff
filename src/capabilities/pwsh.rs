@@ -581,7 +581,8 @@ mod tests {
         let german = "Gr\u{fc}\u{df}e";
         let russian = "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}, \u{43c}\u{438}\u{440}";
         let script = format!(
-            "Write-Output '{german}'\nWrite-Output '{russian}'\n[Console]::Error.WriteLine('{russian} {german}')"
+            "Write-Output '{german}'\nWrite-Output '{russian}'\n\
+             [Console]::Error.WriteLine('{russian} {german}')"
         );
         let res = run_pwsh_full(&CancellationToken::new(), &script)
             .await
@@ -599,7 +600,16 @@ mod tests {
     #[tokio::test]
     async fn cancelling_stops_the_processes_the_script_started() {
         use super::super::pwsh_job::testing::{exits_within, watch};
-        let script = "$info = New-Object System.Diagnostics.ProcessStartInfo 'ping.exe', '-n 120 127.0.0.1'\n$info.UseShellExecute = $false\n$info.CreateNoWindow = $true\n$info.RedirectStandardOutput = $true\n$child = [System.Diagnostics.Process]::Start($info)\nWrite-Output \"child=$($child.Id)\"\nStart-Sleep 120\n";
+        let script = concat!(
+            "$info = New-Object System.Diagnostics.ProcessStartInfo ",
+            "'ping.exe', '-n 120 127.0.0.1'\n",
+            "$info.UseShellExecute = $false\n",
+            "$info.CreateNoWindow = $true\n",
+            "$info.RedirectStandardOutput = $true\n",
+            "$child = [System.Diagnostics.Process]::Start($info)\n",
+            "Write-Output \"child=$($child.Id)\"\n",
+            "Start-Sleep 120\n",
+        );
         let (found, mut children) = tokio::sync::mpsc::unbounded_channel();
         let progress: Progress = std::sync::Arc::new(move |line: String| {
             if let Some(pid) = line

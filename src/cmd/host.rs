@@ -264,7 +264,7 @@ pub fn is_refusal(error: &str) -> bool {
             ConsentError::TimedOut.to_string(),
         ]
         .iter()
-        .any(|t| error == t)
+        .any(|refusal| error == refusal)
 }
 
 fn result_parts(out: &Outcome, ending: Ending, read_only: bool) -> (String, Tone, Option<Tone>) {

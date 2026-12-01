@@ -191,7 +191,7 @@ where
         let chunk = chunk.map_err(|err| format!("download the update: {err}"))?;
         let bytes = chunk.as_ref();
         file.write_all(bytes)
-            .map_err(|e| format!("write {}: {e}", dst.display()))?;
+            .map_err(|err| format!("write {}: {err}", dst.display()))?;
         hasher.update(bytes);
         written += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     }
