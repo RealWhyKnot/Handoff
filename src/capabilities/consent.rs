@@ -69,16 +69,15 @@ pub async fn require_risk_consent_showing(
     summary: &str,
     detail: Option<&str>,
 ) -> Result<(), HandlerError> {
-    let waiting = ctx.consent_record.waiting();
     let (decision, result) = ledger()
-        .require(
+        .require_pausing(
             &ctx.cancel,
             Request::for_kind(kind, summary)
                 .asking(ctx.consent)
                 .showing(detail),
+            || ctx.consent_record.waiting(),
         )
         .await;
-    drop(waiting);
     ctx.consent_record.record(decision);
     result.map_err(|e| HandlerError::plain(e.to_string()))
 }

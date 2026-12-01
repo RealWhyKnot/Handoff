@@ -166,13 +166,22 @@ impl Ledger {
         }
     }
 
-    pub async fn require(&self, cancel: &CancellationToken, mut req: Request) -> Gate {
+    pub async fn require(&self, cancel: &CancellationToken, req: Request) -> Gate {
+        self.require_pausing(cancel, req, || ()).await
+    }
+
+    pub async fn require_pausing<Pause>(
+        &self,
+        cancel: &CancellationToken,
+        mut req: Request,
+        own_dialog: impl FnOnce() -> Pause,
+    ) -> Gate {
         let category = match req.category {
-            Some(c) => c,
+            Some(known) => known,
             None => match category_for(&req.kind) {
-                Some(c) => {
-                    req.category = Some(c);
-                    c
+                Some(found) => {
+                    req.category = Some(found);
+                    found
                 }
                 None => return (Decision::NotRequired, Ok(())),
             },
@@ -198,12 +207,12 @@ impl Ledger {
                     return (Decision::PromptDeny, Err(ConsentError::Denied));
                 }
                 let now = st.now();
-                if let Some(g) = st.grants.get(&category).copied() {
-                    match g.expires_at {
+                if let Some(grant) = st.grants.get(&category).copied() {
+                    match grant.expires_at {
                         Some(exp) if now >= exp => {
                             st.grants.remove(&category);
                         }
-                        Some(exp) if needs.is_some_and(|asked| exp - g.granted_at < asked) => {}
+                        Some(exp) if needs.is_some_and(|asked| exp - grant.granted_at < asked) => {}
                         _ => return (Decision::GrantCached, Ok(())),
                     }
                 }
@@ -241,12 +250,14 @@ impl Ledger {
                 category,
                 armed: true,
             };
+            let paused = own_dialog();
             tell(&req, Step::Asking);
             let picked = self.ask(cancel, &req).await.map(|answer| match answer {
                 Answer::No => None,
                 Answer::Once => Some(Term::Once),
                 Answer::ForGrant => Some(term),
             });
+            drop(paused);
             tell(&req, step_for(&picked));
             self.record(category, &picked);
             guard.armed = false;

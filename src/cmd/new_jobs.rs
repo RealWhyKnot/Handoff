@@ -462,6 +462,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn waiting_behind_another_dialog_counts_against_the_timeout() {
+        let _guard = SessionGuard::with_prompt(answer_after(Duration::from_secs(90)));
+        let jobs = jobs_with(approved_then_runs_for(Duration::from_secs(40)));
+        let first = command("c_first", 100_000);
+        let second = command("c_second", 100_000);
+        let first_running = jobs.register(&first.id);
+        let second_running = jobs.register(&second.id);
+        let started = tokio::time::Instant::now();
+        let first_job = tokio::spawn({
+            let jobs = jobs.clone();
+            async move { jobs.run(&first, 1, first_running).await }
+        });
+        let second_job = tokio::spawn({
+            let jobs = jobs.clone();
+            async move {
+                let (out, ending, detail) = jobs.run(&second, 2, second_running).await;
+                (out, ending, detail, started.elapsed())
+            }
+        });
+        let (first_out, first_ending, _) = first_job.await.unwrap();
+        assert!(first_out.ok, "{}", first_out.error);
+        assert_eq!(first_ending, Ending::Done);
+        let (out, ending, detail, stopped_after) = second_job.await.unwrap();
+        assert_eq!(out.error, "command timed out");
+        assert_eq!(ending, Ending::Stopped);
+        assert_eq!(detail, "It ran longer than the 1 min 40 s it was given.");
+        assert_eq!(stopped_after, Duration::from_secs(190));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_lost_connection_withdraws_the_question_and_stops_the_command() {
         let (prompt, mut asked) = held_open();
         let _guard = SessionGuard::with_prompt(prompt);
