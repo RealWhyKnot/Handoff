@@ -1,4 +1,5 @@
 use num_traits::ToPrimitive;
+use std::path::PathBuf;
 use std::process::Stdio;
 
 use serde_json::Value;
@@ -8,6 +9,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use crate::dispatch::{CapResult, Failure, Handler, Progress, handler};
+use crate::util;
 
 pub const STDOUT_CAP: usize = 4 << 20;
 pub const STDERR_CAP: usize = 512 << 10;
@@ -19,8 +21,12 @@ const BOOTSTRAP: &str = concat!(
     "$OutputEncoding = New-Object Text.UTF8Encoding $false; ",
     ". ([scriptblock]::Create((New-Object IO.StreamReader(",
     "[Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false))).ReadToEnd())); ",
+    "if ($null -ne $LASTEXITCODE -and $env:HANDOFF_NATIVE_EXIT_FILE) { try { ",
+    "[IO.File]::WriteAllText($env:HANDOFF_NATIVE_EXIT_FILE, [string]$LASTEXITCODE) ",
+    "} catch {} }; ",
     "exit 0"
 );
+const NATIVE_EXIT_VAR: &str = "HANDOFF_NATIVE_EXIT_FILE";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -31,8 +37,37 @@ pub struct PwshResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub exit_code: i64,
+    pub native_exit_code: Option<i64>,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
+}
+
+struct NativeExitFile {
+    path: PathBuf,
+}
+
+impl NativeExitFile {
+    fn new() -> NativeExitFile {
+        let name = format!("handoff-{}.exit", util::unique_id("ps"));
+        NativeExitFile {
+            path: std::env::temp_dir().join(name),
+        }
+    }
+
+    async fn read(&self) -> Option<i64> {
+        let path = self.path.clone();
+        let text = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
+            .await
+            .ok()?
+            .ok()?;
+        text.trim().parse().ok()
+    }
+}
+
+impl Drop for NativeExitFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +120,7 @@ pub async fn run_pwsh_echo(
             f,
         ))
     })?;
+    let native_exit = NativeExitFile::new();
     let mut command = Command::new("powershell.exe");
     command
         .args([
@@ -95,6 +131,7 @@ pub async fn run_pwsh_echo(
             "-Command",
             BOOTSTRAP,
         ])
+        .env(NATIVE_EXIT_VAR, &native_exit.path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -144,6 +181,7 @@ pub async fn run_pwsh_echo(
         stdout,
         stderr,
         exit_code: status.code().map_or(-1, i64::from),
+        native_exit_code: native_exit.read().await,
         stdout_truncated,
         stderr_truncated,
     };
@@ -436,7 +474,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(native.exit_code, 0);
+        assert_eq!(native.native_exit_code, Some(1));
         assert_eq!(String::from_utf8_lossy(&native.stdout).trim(), "copied");
+
+        let robocopy_style = run_pwsh_full(&cancel, "cmd.exe /c exit 3").await.unwrap();
+        assert_eq!(robocopy_style.exit_code, 0);
+        assert_eq!(robocopy_style.native_exit_code, Some(3));
 
         let quiet = run_pwsh_full(
             &cancel,
@@ -445,6 +488,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(quiet.exit_code, 0);
+        assert_eq!(quiet.native_exit_code, None);
         assert_eq!(String::from_utf8_lossy(&quiet.stdout).trim(), "a");
         assert_eq!(String::from_utf8_lossy(&quiet.stderr).trim(), "");
 
@@ -454,12 +498,12 @@ mod tests {
         assert_eq!(reported.exit_code, 0);
         assert!(String::from_utf8_lossy(&reported.stderr).contains("handoff-missing-zz"));
 
-        let explicit = run_pwsh_full(&cancel, "Write-Output partial\nexit 3")
+        let explicit = run_pwsh_full(&cancel, "Write-Output partial\nexit 5")
             .await
             .unwrap_err();
-        assert_eq!(explicit.0.exit_code, 3);
-        assert_eq!(explicit.1.message, "powershell exited 3");
-        assert_eq!(explicit.1.exit_code, Some(3));
+        assert_eq!(explicit.0.exit_code, 5);
+        assert_eq!(explicit.1.message, "powershell exited 5");
+        assert_eq!(explicit.1.exit_code, Some(5));
         assert_eq!(explicit.1.stdout.trim(), "partial");
 
         let thrown = run_pwsh_full(&cancel, "throw 'boom'").await.unwrap_err();

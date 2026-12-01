@@ -73,6 +73,14 @@ pub(super) fn print_exec_result(reply: &Reply, ok: bool) {
             None => crate::outln!("{}", util::go_pretty_json(other)),
         },
     }
+    if let Some(note) = native_exit_note(reply) {
+        crate::errln!("{note}");
+    }
+}
+
+pub(super) fn native_exit_note(reply: &Reply) -> Option<String> {
+    let code = reply.get("result")?.get("native_exit_code")?.as_i64()?;
+    (code != 0).then(|| format!("note: the last program the script ran exited with code {code}"))
 }
 
 pub(super) fn cell(v: &Value) -> String {

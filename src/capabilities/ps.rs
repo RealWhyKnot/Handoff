@@ -92,6 +92,7 @@ async fn ps_exec(ctx: Ctx, args: Args) -> CapResult {
         Ok(res) => {
             let mut out = json!({
                 "exit_code": res.exit_code,
+                "native_exit_code": res.native_exit_code,
                 "stdout": String::from_utf8_lossy(&res.stdout),
                 "stderr": String::from_utf8_lossy(&res.stderr),
                 "truncated": res.stdout_truncated || res.stderr_truncated,
@@ -350,9 +351,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res["exit_code"], json!(0));
+        assert_eq!(res["native_exit_code"], Value::Null);
         assert!(res["stdout"].as_str().unwrap().contains("ok"));
         assert_eq!(res["stderr"], json!(""));
         assert_eq!(history_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failing_last_native_command_is_reported_without_failing_the_run() {
+        if !cfg!(windows) {
+            return;
+        }
+        let (prompt, _calls) = counting_prompt(true);
+        let _guard = SessionGuard::with_prompt(prompt);
+        reset_history();
+        let script = "Write-Output pushed\ncmd.exe /c exit 1";
+        let res = ps_exec(Ctx::default(), args(json!({ "script": script })))
+            .await
+            .unwrap();
+        assert_eq!(res["exit_code"], json!(0));
+        assert_eq!(res["native_exit_code"], json!(1));
+        reset_history();
     }
 
     #[tokio::test]

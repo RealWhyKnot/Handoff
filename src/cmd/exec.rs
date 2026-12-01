@@ -174,7 +174,7 @@ mod tests {
     use crate::capabilities::consent::testing::SessionGuard;
     use crate::cmd::exec_describe::local_specs;
     use crate::cmd::exec_relay::{Awaited, UnknownId, await_result};
-    use crate::cmd::exec_render::argument_warnings;
+    use crate::cmd::exec_render::{argument_warnings, native_exit_note};
     use serde_json::json;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -675,6 +675,21 @@ mod tests {
             argument_warnings(&reply(json!({"ignored": ["size"]}))),
             ["ignored: size (net.ping doesn't take this argument)"]
         );
+    }
+
+    #[test]
+    fn a_failing_last_program_gets_a_note() {
+        let note = |native: Value| {
+            let reply = json!({"ok": true, "result": {"exit_code": 0, "native_exit_code": native}});
+            native_exit_note(reply.as_object().unwrap())
+        };
+        assert_eq!(
+            note(json!(1)).as_deref(),
+            Some("note: the last program the script ran exited with code 1")
+        );
+        assert_eq!(note(json!(0)), None);
+        assert_eq!(note(Value::Null), None);
+        assert_eq!(native_exit_note(&Reply::new()), None);
     }
 
     #[test]
