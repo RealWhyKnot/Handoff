@@ -694,7 +694,7 @@ mod tests {
         };
         assert_eq!(
             note(json!(1)).as_deref(),
-            Some("note: the last program the script ran exited with code 1")
+            Some("note: the last program or script it called exited with code 1")
         );
         assert_eq!(note(json!(0)), None);
         assert_eq!(note(Value::Null), None);
