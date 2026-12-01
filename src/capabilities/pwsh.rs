@@ -19,11 +19,14 @@ const MESSAGE_CAP: usize = 4 << 10;
 const BOOTSTRAP: &str = concat!(
     "try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}; ",
     "$OutputEncoding = New-Object Text.UTF8Encoding $false; ",
+    "Set-Variable -Name HandoffNativeExitFile -Option Constant ",
+    "-Value $env:HANDOFF_NATIVE_EXIT_FILE; ",
+    "Remove-Item Env:HANDOFF_NATIVE_EXIT_FILE -ErrorAction SilentlyContinue; ",
     ". ([scriptblock]::Create((New-Object IO.StreamReader(",
     "[Console]::OpenStandardInput(),(New-Object Text.UTF8Encoding $false))).ReadToEnd())); ",
     "if (-not $?) { exit 1 }; ",
-    "if ($null -ne $LASTEXITCODE -and $env:HANDOFF_NATIVE_EXIT_FILE) { try { ",
-    "[IO.File]::WriteAllText($env:HANDOFF_NATIVE_EXIT_FILE, [string]$LASTEXITCODE) ",
+    "if ($null -ne $LASTEXITCODE -and $HandoffNativeExitFile) { try { ",
+    "[IO.File]::WriteAllText($HandoffNativeExitFile, [string]$LASTEXITCODE) ",
     "} catch {} }; ",
     "exit 0"
 );
@@ -523,6 +526,26 @@ mod tests {
 
         let parse_failed = run_pwsh_full(&cancel, "[int]::Parse('x')").await.unwrap();
         assert_eq!(parse_failed.exit_code, 0);
+    }
+
+    #[tokio::test]
+    async fn child_processes_do_not_see_the_exit_file_path() {
+        if !cfg!(windows) {
+            return;
+        }
+        let script = concat!(
+            "cmd.exe /c \"echo [%HANDOFF_NATIVE_EXIT_FILE%]\"\n",
+            "Write-Output \"[$env:HANDOFF_NATIVE_EXIT_FILE]\"\n",
+            "cmd.exe /c exit 4",
+        );
+        let res = run_pwsh_full(&CancellationToken::new(), script)
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+        assert_eq!(lines, ["[%HANDOFF_NATIVE_EXIT_FILE%]", "[]"]);
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.native_exit_code, Some(4));
     }
 
     #[tokio::test]
