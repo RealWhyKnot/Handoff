@@ -75,7 +75,7 @@ impl fmt::Display for ConsentError {
             ConsentError::TimedOut => {
                 f.write_str("nobody answered the permission question in time")
             }
-            ConsentError::Other(s) => f.write_str(s),
+            ConsentError::Other(message) => f.write_str(message),
         }
     }
 }
@@ -116,7 +116,7 @@ impl Request {
     #[must_use]
     pub fn term(&self) -> Term {
         match self.category.or_else(|| category_for(&self.kind)) {
-            Some(c) => term_for(c, self.ask),
+            Some(category) => term_for(category, self.ask),
             None => Term::Session,
         }
     }
@@ -149,11 +149,14 @@ pub type Observer = Arc<dyn Fn(&Event) + Send + Sync>;
 static OBSERVER: Mutex<Option<Observer>> = Mutex::new(None);
 
 pub fn set_observer(observer: Option<Observer>) {
-    *OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = observer;
+    *OBSERVER.lock().unwrap_or_else(|err| err.into_inner()) = observer;
 }
 
 pub(super) fn tell(request: &Request, step: Step) {
-    let observer = OBSERVER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let observer = OBSERVER
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
     if let Some(observer) = observer {
         observer(&Event {
             request: request.clone(),
@@ -202,11 +205,11 @@ mod tests {
 
     fn counting(answer: Answer, delay_ms: u64) -> (Prompt, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&calls);
+        let count = Arc::clone(&calls);
         let prompt: Prompt = Arc::new(move |_, _| {
-            let c = Arc::clone(&c);
+            let count = Arc::clone(&count);
             Box::pin(async move {
-                c.fetch_add(1, Ordering::SeqCst);
+                count.fetch_add(1, Ordering::SeqCst);
                 if delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
@@ -226,70 +229,72 @@ mod tests {
 
     #[tokio::test]
     async fn grant_in_one_category_does_not_cover_another() {
-        let (p, calls) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
         for kind in ["pico.reset", "ps.exec", "fs.delete"] {
-            assert!(l.require(&tok(), req(kind)).await.1.is_ok(), "{kind}");
+            assert!(ledger.require(&tok(), req(kind)).await.1.is_ok(), "{kind}");
         }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
     async fn second_command_in_the_same_category_reuses_the_grant() {
-        let (p, calls) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
         for kind in ["fs.delete", "fs.mkdir", "fs.upload"] {
-            assert!(l.require(&tok(), req(kind)).await.1.is_ok(), "{kind}");
+            assert!(ledger.require(&tok(), req(kind)).await.1.is_ok(), "{kind}");
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn concurrent_requests_in_one_category_prompt_once() {
-        let (p, calls) = counting(Answer::ForGrant, 25);
-        let l = Arc::new(Ledger::new(p));
+        let (prompt, calls) = counting(Answer::ForGrant, 25);
+        let ledger = Arc::new(Ledger::new(prompt));
         let mut tasks = Vec::new();
         for _ in 0..8 {
-            let l = Arc::clone(&l);
+            let ledger = Arc::clone(&ledger);
             tasks.push(tokio::spawn(async move {
-                l.require(&CancellationToken::new(), Request::for_kind("ps.exec", ""))
+                ledger
+                    .require(&CancellationToken::new(), Request::for_kind("ps.exec", ""))
                     .await
             }));
         }
-        for t in tasks {
-            assert!(t.await.unwrap().1.is_ok());
+        for task in tasks {
+            assert!(task.await.unwrap().1.is_ok());
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn concurrent_requests_in_different_categories_prompt_separately() {
-        let (p, calls) = counting(Answer::ForGrant, 10);
-        let l = Arc::new(Ledger::new(p));
+        let (prompt, calls) = counting(Answer::ForGrant, 10);
+        let ledger = Arc::new(Ledger::new(prompt));
         let mut tasks = Vec::new();
         for kind in ["ps.exec", "fs.delete", "svc.control"] {
-            let l = Arc::clone(&l);
+            let ledger = Arc::clone(&ledger);
             tasks.push(tokio::spawn(async move {
-                l.require(&CancellationToken::new(), Request::for_kind(kind, ""))
+                ledger
+                    .require(&CancellationToken::new(), Request::for_kind(kind, ""))
                     .await
             }));
         }
-        for t in tasks {
-            assert!(t.await.unwrap().1.is_ok());
+        for task in tasks {
+            assert!(task.await.unwrap().1.is_ok());
         }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
     async fn denial_is_not_terminal_for_the_session() {
-        let (p, calls) = counting(Answer::No, 0);
-        let l = Ledger::new(p);
+        let (prompt, calls) = counting(Answer::No, 0);
+        let ledger = Ledger::new(prompt);
         assert_eq!(
-            l.require(&tok(), req("fs.delete")).await.1,
+            ledger.require(&tok(), req("fs.delete")).await.1,
             Err(ConsentError::Denied)
         );
-        l.advance(Duration::from_secs(12));
-        let (decision, res) = l.require(&tok(), req("fs.delete")).await;
+        ledger.advance(Duration::from_secs(12));
+        let (decision, res) = ledger.require(&tok(), req("fs.delete")).await;
         assert_eq!(decision, Decision::PromptDeny);
         assert!(matches!(res, Err(ConsentError::AutoDeclined { .. })));
         assert_eq!(
@@ -299,9 +304,9 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        l.advance(DENY_BACKOFF + Duration::from_secs(1));
+        ledger.advance(DENY_BACKOFF + Duration::from_secs(1));
         assert_eq!(
-            l.require(&tok(), req("fs.delete")).await.1,
+            ledger.require(&tok(), req("fs.delete")).await.1,
             Err(ConsentError::Denied)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -309,47 +314,47 @@ mod tests {
 
     #[tokio::test]
     async fn exec_grant_expires() {
-        let (p, calls) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
-        assert!(l.require(&tok(), req("ps.exec")).await.1.is_ok());
-        l.advance(EXEC_GRANT_TTL.checked_sub(Duration::from_secs(60)).unwrap());
-        assert!(l.require(&tok(), req("ps.exec")).await.1.is_ok());
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
+        assert!(ledger.require(&tok(), req("ps.exec")).await.1.is_ok());
+        ledger.advance(EXEC_GRANT_TTL.checked_sub(Duration::from_secs(60)).unwrap());
+        assert!(ledger.require(&tok(), req("ps.exec")).await.1.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        l.advance(Duration::from_secs(120));
-        assert!(l.require(&tok(), req("ps.exec")).await.1.is_ok());
+        ledger.advance(Duration::from_secs(120));
+        assert!(ledger.require(&tok(), req("ps.exec")).await.1.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
     async fn power_is_never_remembered() {
-        let (p, calls) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
         for _ in 0..3 {
-            assert!(l.require(&tok(), req("sys.restart")).await.1.is_ok());
+            assert!(ledger.require(&tok(), req("sys.restart")).await.1.is_ok());
         }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
     async fn revoke_all_forces_a_fresh_prompt() {
-        let (p, calls) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
-        assert!(l.require(&tok(), req("fs.delete")).await.1.is_ok());
-        assert_eq!(l.revoke_all(), 1);
-        assert!(l.grants().is_empty());
-        assert!(l.require(&tok(), req("fs.delete")).await.1.is_ok());
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
+        assert!(ledger.require(&tok(), req("fs.delete")).await.1.is_ok());
+        assert_eq!(ledger.revoke_all(), 1);
+        assert!(ledger.grants().is_empty());
+        assert!(ledger.require(&tok(), req("fs.delete")).await.1.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
     async fn deny_everything_refuses_without_prompting() {
-        let (p, calls) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
-        l.deny_everything();
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
+        ledger.deny_everything();
         for kind in ["ps.exec", "fs.delete", "tunnel.open"] {
             assert_eq!(
-                l.require(&tok(), req(kind)).await.1,
+                ledger.require(&tok(), req(kind)).await.1,
                 Err(ConsentError::Denied),
                 "{kind}"
             );
@@ -359,9 +364,9 @@ mod tests {
 
     #[tokio::test]
     async fn ungated_kind_needs_no_consent() {
-        let (p, calls) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
-        let (decision, res) = l.require(&tok(), req("sys.info")).await;
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
+        let (decision, res) = ledger.require(&tok(), req("sys.info")).await;
         assert!(res.is_ok());
         assert_eq!(decision, Decision::NotRequired);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -369,14 +374,14 @@ mod tests {
 
     #[tokio::test]
     async fn decisions_are_reported_for_the_audit_log() {
-        let (p, _) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
+        let (prompt, _) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
         assert_eq!(
-            l.require(&tok(), req("fs.delete")).await.0,
+            ledger.require(&tok(), req("fs.delete")).await.0,
             Decision::PromptAllowFor(15)
         );
         assert_eq!(
-            l.require(&tok(), req("fs.mkdir")).await.0,
+            ledger.require(&tok(), req("fs.mkdir")).await.0,
             Decision::GrantCached
         );
     }
@@ -384,16 +389,17 @@ mod tests {
     #[tokio::test]
     async fn dropped_prompt_releases_the_category() {
         let (slow, _) = counting(Answer::ForGrant, 5_000);
-        let l = Arc::new(Ledger::new(slow));
-        let l2 = Arc::clone(&l);
+        let ledger = Arc::new(Ledger::new(slow));
+        let ledger_clone = Arc::clone(&ledger);
         let task = tokio::spawn(async move {
-            l2.require(&CancellationToken::new(), Request::for_kind("ps.exec", ""))
+            ledger_clone
+                .require(&CancellationToken::new(), Request::for_kind("ps.exec", ""))
                 .await
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         task.abort();
         let _ = task.await;
-        assert!(!l.lock().asking.contains(&Category::Exec));
+        assert!(!ledger.lock().asking.contains(&Category::Exec));
     }
 
     #[test]
@@ -416,8 +422,8 @@ mod tests {
             ..Request::default()
         });
         assert!(text.contains("Stop exe.ssecorp spooler"), "{text}");
-        for c in ['\u{202E}', '\u{202C}', '\u{200B}', '\u{7}'] {
-            assert!(!text.contains(c));
+        for character in ['\u{202E}', '\u{202C}', '\u{200B}', '\u{7}'] {
+            assert!(!text.contains(character));
         }
 
         let text = prompt_text(&Request {
@@ -478,32 +484,33 @@ mod tests {
 
     #[tokio::test]
     async fn files_grant_expires_after_fifteen_minutes() {
-        let (p, calls) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
         assert_eq!(
-            l.require(&tok(), req("fs.delete")).await.0,
+            ledger.require(&tok(), req("fs.delete")).await.0,
             Decision::PromptAllowFor(15)
         );
-        l.advance(
+        ledger.advance(
             FILES_GRANT_TTL
                 .checked_sub(Duration::from_secs(60))
                 .unwrap(),
         );
         assert_eq!(
-            l.require(&tok(), req("fs.mkdir")).await.0,
+            ledger.require(&tok(), req("fs.mkdir")).await.0,
             Decision::GrantCached
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(
-            l.grants()
+            ledger
+                .grants()
                 .iter()
                 .all(super::super::consent_ledger::Grant::expires)
         );
 
-        l.advance(Duration::from_secs(120));
-        assert!(l.grants().is_empty());
+        ledger.advance(Duration::from_secs(120));
+        assert!(ledger.grants().is_empty());
         assert_eq!(
-            l.require(&tok(), req("fs.upload")).await.0,
+            ledger.require(&tok(), req("fs.upload")).await.0,
             Decision::PromptAllowFor(15)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -511,12 +518,12 @@ mod tests {
 
     fn waits_for_cancel() -> (Prompt, Arc<AtomicUsize>) {
         let closed = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&closed);
+        let closed_clone = Arc::clone(&closed);
         let prompt: Prompt = Arc::new(move |cancel: CancellationToken, _| {
-            let c = Arc::clone(&c);
+            let closed_clone = Arc::clone(&closed_clone);
             Box::pin(async move {
                 cancel.cancelled().await;
-                c.fetch_add(1, Ordering::SeqCst);
+                closed_clone.fetch_add(1, Ordering::SeqCst);
                 Err(ConsentError::Cancelled)
             })
         });
@@ -525,37 +532,37 @@ mod tests {
 
     #[tokio::test]
     async fn unanswered_prompt_is_closed_and_refused_after_the_timeout() {
-        let (p, closed) = waits_for_cancel();
-        let l = Ledger::with_timeout(p, Duration::from_millis(50));
-        let (decision, res) = within(l.require(&tok(), req("ps.exec"))).await;
+        let (prompt, closed) = waits_for_cancel();
+        let ledger = Ledger::with_timeout(prompt, Duration::from_millis(50));
+        let (decision, res) = within(ledger.require(&tok(), req("ps.exec"))).await;
         assert_eq!(decision, Decision::PromptDeny);
         assert_eq!(res, Err(ConsentError::TimedOut));
         assert_eq!(closed.load(Ordering::SeqCst), 1);
-        assert!(!l.lock().denied.contains_key(&Category::Exec));
-        assert!(!l.lock().asking.contains(&Category::Exec));
+        assert!(!ledger.lock().denied.contains_key(&Category::Exec));
+        assert!(!ledger.lock().asking.contains(&Category::Exec));
     }
 
     #[tokio::test]
     async fn cancelling_the_command_closes_the_prompt() {
-        let (p, closed) = waits_for_cancel();
-        let l = Arc::new(Ledger::new(p));
+        let (prompt, closed) = waits_for_cancel();
+        let ledger = Arc::new(Ledger::new(prompt));
         let cancel = tok();
-        let l2 = Arc::clone(&l);
+        let ledger_clone = Arc::clone(&ledger);
         let c2 = cancel.clone();
-        let task = tokio::spawn(async move { l2.require(&c2, req("fs.delete")).await });
+        let task = tokio::spawn(async move { ledger_clone.require(&c2, req("fs.delete")).await });
         tokio::time::sleep(Duration::from_millis(30)).await;
         cancel.cancel();
         let (decision, res) = within(task).await.unwrap();
         assert_eq!(decision, Decision::PromptDeny);
         assert_eq!(res, Err(ConsentError::Cancelled));
         assert_eq!(closed.load(Ordering::SeqCst), 1);
-        assert!(!l.lock().asking.contains(&Category::Files));
+        assert!(!ledger.lock().asking.contains(&Category::Files));
     }
 
     #[tokio::test]
     async fn prompt_that_ignores_cancel_does_not_hang_the_command() {
         let (slow, _) = counting(Answer::ForGrant, 60_000);
-        let l = Ledger::new(slow);
+        let ledger = Ledger::new(slow);
         let cancel = tok();
         let c2 = cancel.clone();
         tokio::spawn(async move {
@@ -563,7 +570,7 @@ mod tests {
             c2.cancel();
         });
         let started = Instant::now();
-        let (_, res) = l.require(&cancel, req("ps.exec")).await;
+        let (_, res) = ledger.require(&cancel, req("ps.exec")).await;
         assert_eq!(res, Err(ConsentError::Cancelled));
         assert!(started.elapsed() < PROMPT_CLOSE_WAIT + Duration::from_secs(1));
     }
@@ -572,14 +579,14 @@ mod tests {
     async fn observer_hears_the_question_and_the_answer() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = Arc::clone(&seen);
-        set_observer(Some(Arc::new(move |e: &Event| {
-            if e.request.summary == "observer-test" {
-                s2.lock().unwrap().push(e.step.clone());
+        set_observer(Some(Arc::new(move |event: &Event| {
+            if event.request.summary == "observer-test" {
+                s2.lock().unwrap().push(event.step.clone());
             }
         })));
-        let (p, _) = counting(Answer::No, 0);
-        let l = Ledger::new(p);
-        let _ = l
+        let (prompt, _) = counting(Answer::No, 0);
+        let ledger = Ledger::new(prompt);
+        let _ = ledger
             .require(&tok(), Request::for_kind("proc.kill", "observer-test"))
             .await;
         set_observer(None);
@@ -590,13 +597,13 @@ mod tests {
         Request::for_kind(kind, "").asking(ask)
     }
 
-    fn args_of(v: serde_json::Value) -> Map<String, Value> {
-        serde_json::from_value(v).unwrap()
+    fn args_of(value: serde_json::Value) -> Map<String, Value> {
+        serde_json::from_value(value).unwrap()
     }
 
     #[test]
     fn consent_minutes_is_parsed_and_removed() {
-        for (v, want) in [
+        for (value, want) in [
             (serde_json::json!({}), Ask::Default),
             (serde_json::json!({"consent_minutes": null}), Ask::Default),
             (serde_json::json!({"consent_minutes": 0}), Ask::Once),
@@ -606,9 +613,9 @@ mod tests {
                 Ask::Minutes(240),
             ),
         ] {
-            let mut args = args_of(v.clone());
+            let mut args = args_of(value.clone());
             args.insert("script".into(), Value::from("Get-Date"));
-            assert_eq!(take_ask("ps.exec", &mut args), Ok(want), "{v}");
+            assert_eq!(take_ask("ps.exec", &mut args), Ok(want), "{value}");
             assert!(!args.contains_key(CONSENT_ARG));
             assert_eq!(args["script"], Value::from("Get-Date"));
         }
@@ -628,7 +635,11 @@ mod tests {
             let mut args = args_of(serde_json::json!({ "consent_minutes": bad }));
             assert_eq!(
                 take_ask("ps.exec", &mut args),
-                Err("ps.exec: 'consent_minutes' must be a whole number from 0 to 240 (0 means just this once)".to_string()),
+                Err(concat!(
+                    "ps.exec: 'consent_minutes' must be a whole number from 0 to 240 ",
+                    "(0 means just this once)"
+                )
+                .to_string()),
                 "{bad}"
             );
         }
@@ -683,69 +694,72 @@ mod tests {
 
     #[tokio::test]
     async fn one_off_request_is_not_remembered() {
-        let (p, calls) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
         for _ in 0..3 {
-            let (decision, res) = l.require(&tok(), asked("ps.exec", Ask::Once)).await;
+            let (decision, res) = ledger.require(&tok(), asked("ps.exec", Ask::Once)).await;
             assert!(res.is_ok());
             assert_eq!(decision, Decision::PromptAllowOnce);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert!(l.grants().is_empty());
+        assert!(ledger.grants().is_empty());
     }
 
     #[tokio::test]
     async fn host_can_shorten_a_grant_to_one_time() {
-        let (p, calls) = counting(Answer::Once, 0);
-        let l = Ledger::new(p);
+        let (prompt, calls) = counting(Answer::Once, 0);
+        let ledger = Ledger::new(prompt);
         for _ in 0..2 {
             assert_eq!(
-                l.require(&tok(), req("fs.delete")).await,
+                ledger.require(&tok(), req("fs.delete")).await,
                 (Decision::PromptAllowOnce, Ok(()))
             );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(l.grants().is_empty());
+        assert!(ledger.grants().is_empty());
     }
 
     #[tokio::test]
     async fn asked_length_sets_when_the_grant_runs_out() {
-        let (p, calls) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
         assert_eq!(
-            l.require(&tok(), asked("ps.exec", Ask::Minutes(30)))
+            ledger
+                .require(&tok(), asked("ps.exec", Ask::Minutes(30)))
                 .await
                 .0,
             Decision::PromptAllowFor(30)
         );
-        l.advance(Duration::from_mins(29));
+        ledger.advance(Duration::from_mins(29));
         assert_eq!(
-            l.require(&tok(), req("ps.exec")).await.0,
+            ledger.require(&tok(), req("ps.exec")).await.0,
             Decision::GrantCached
         );
-        l.advance(Duration::from_mins(2));
-        assert!(l.grants().is_empty());
+        ledger.advance(Duration::from_mins(2));
+        assert!(ledger.grants().is_empty());
         assert_eq!(
-            l.require(&tok(), req("ps.exec")).await.0,
+            ledger.require(&tok(), req("ps.exec")).await.0,
             Decision::PromptAllowFor(15)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        let (p, _) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
+        let (prompt, _) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
         assert_eq!(
-            l.require(&tok(), asked("tunnel.open", Ask::Minutes(5)))
+            ledger
+                .require(&tok(), asked("tunnel.open", Ask::Minutes(5)))
                 .await
                 .0,
             Decision::PromptAllowFor(5)
         );
         assert!(
-            l.grants()
+            ledger
+                .grants()
                 .iter()
                 .all(super::super::consent_ledger::Grant::expires)
         );
-        l.advance(Duration::from_mins(5));
-        assert!(l.grants().is_empty());
+        ledger.advance(Duration::from_mins(5));
+        assert!(ledger.grants().is_empty());
     }
 
     #[tokio::test]
@@ -910,33 +924,36 @@ mod tests {
     #[tokio::test]
     async fn declining_a_longer_grant_keeps_the_one_already_given() {
         let answers = Arc::new(Mutex::new(vec![Answer::No, Answer::ForGrant]));
-        let p: Prompt = Arc::new(move |_, _| {
+        let prompt: Prompt = Arc::new(move |_, _| {
             let next = answers.lock().unwrap().pop().unwrap();
             Box::pin(async move { Ok(next) })
         });
-        let l = Ledger::new(p);
-        assert!(l.require(&tok(), req("ps.exec")).await.1.is_ok());
+        let ledger = Ledger::new(prompt);
+        assert!(ledger.require(&tok(), req("ps.exec")).await.1.is_ok());
         assert_eq!(
-            l.require(&tok(), asked("ps.exec", Ask::Minutes(60))).await,
+            ledger
+                .require(&tok(), asked("ps.exec", Ask::Minutes(60)))
+                .await,
             (Decision::PromptDeny, Err(ConsentError::Denied))
         );
         assert_eq!(
-            l.require(&tok(), req("ps.exec")).await.0,
+            ledger.require(&tok(), req("ps.exec")).await.0,
             Decision::GrantCached
         );
-        assert_eq!(l.grants().len(), 1);
+        assert_eq!(ledger.grants().len(), 1);
     }
 
     #[tokio::test]
     async fn session_grant_covers_a_timed_ask() {
-        let (p, calls) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
+        let (prompt, calls) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
         assert_eq!(
-            l.require(&tok(), req("tunnel.open")).await.0,
+            ledger.require(&tok(), req("tunnel.open")).await.0,
             Decision::PromptAllow
         );
         assert_eq!(
-            l.require(&tok(), asked("tunnel.open", Ask::Minutes(240)))
+            ledger
+                .require(&tok(), asked("tunnel.open", Ask::Minutes(240)))
                 .await
                 .0,
             Decision::GrantCached
@@ -948,18 +965,18 @@ mod tests {
     async fn power_stays_one_time_whatever_is_asked() {
         let terms = Arc::new(Mutex::new(Vec::new()));
         let t2 = Arc::clone(&terms);
-        let p: Prompt = Arc::new(move |_, req: Request| {
+        let prompt: Prompt = Arc::new(move |_, req: Request| {
             t2.lock().unwrap().push(req.term());
             Box::pin(async { Ok(Answer::ForGrant) })
         });
-        let l = Ledger::new(p);
+        let ledger = Ledger::new(prompt);
         for ask in [Ask::Default, Ask::Minutes(60), Ask::Once] {
             assert_eq!(
-                l.require(&tok(), asked("sys.restart", ask)).await,
+                ledger.require(&tok(), asked("sys.restart", ask)).await,
                 (Decision::PromptAllowOnce, Ok(()))
             );
         }
-        assert!(l.grants().is_empty());
+        assert!(ledger.grants().is_empty());
         assert_eq!(*terms.lock().unwrap(), vec![Term::Once; 3]);
     }
 
@@ -967,22 +984,22 @@ mod tests {
     async fn observer_hears_what_the_host_picked() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = Arc::clone(&seen);
-        set_observer(Some(Arc::new(move |e: &Event| {
-            if e.request.summary == "picked-test" {
-                s2.lock().unwrap().push(e.step.clone());
+        set_observer(Some(Arc::new(move |event: &Event| {
+            if event.request.summary == "picked-test" {
+                s2.lock().unwrap().push(event.step.clone());
             }
         })));
-        let (p, _) = counting(Answer::ForGrant, 0);
-        let l = Ledger::new(p);
-        let _ = l
+        let (prompt, _) = counting(Answer::ForGrant, 0);
+        let ledger = Ledger::new(prompt);
+        let _ = ledger
             .require(
                 &tok(),
                 Request::for_kind("ps.exec", "picked-test").asking(Ask::Minutes(45)),
             )
             .await;
-        let (p, _) = counting(Answer::Once, 0);
-        let l = Ledger::new(p);
-        let _ = l
+        let (prompt, _) = counting(Answer::Once, 0);
+        let ledger = Ledger::new(prompt);
+        let _ = ledger
             .require(&tok(), Request::for_kind("fs.delete", "picked-test"))
             .await;
         set_observer(None);
@@ -1010,7 +1027,7 @@ mod tests {
     #[test]
     fn prompt_parts_keep_the_command_apart_from_the_explanation() {
         let script = (1..=30)
-            .map(|i| format!("Write-Output 'line {i}'"))
+            .map(|index| format!("Write-Output 'line {index}'"))
             .collect::<Vec<_>>()
             .join("\n");
         let parts = prompt_parts(&exec_request(
@@ -1062,8 +1079,8 @@ mod tests {
         assert!(parts.command.unwrap().chars().count() < 2_100);
         assert!(parts.summary.starts_with("Runs this PowerShell script"));
 
-        let lines: String = (1..=2000).fold(String::new(), |mut out, i| {
-            writeln!(out, "Write-Output {i}").expect("writing to a String cannot fail");
+        let lines: String = (1..=2000).fold(String::new(), |mut out, index| {
+            writeln!(out, "Write-Output {index}").expect("writing to a String cannot fail");
             out
         });
         let parts = prompt_parts(
@@ -1123,8 +1140,8 @@ mod tests {
         assert!(!typed_question(Term::Once).contains("or o"));
     }
 
-    async fn within<F: std::future::Future>(f: F) -> F::Output {
-        tokio::time::timeout(Duration::from_secs(5), f)
+    async fn within<F: std::future::Future>(future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(5), future)
             .await
             .expect("timed out")
     }

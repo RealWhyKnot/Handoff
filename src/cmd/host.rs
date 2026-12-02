@@ -62,8 +62,10 @@ pub struct Board {
     presence_gen: AtomicU64,
 }
 
-fn guard<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+fn guard<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Board {
@@ -118,7 +120,7 @@ impl Board {
 
     pub fn finish(&self, id: &str, ending: Ending) -> Option<Running> {
         let mut running = guard(&self.running);
-        let at = running.iter().position(|r| r.id == id)?;
+        let at = running.iter().position(|job| job.id == id)?;
         let job = running.remove(at);
         drop(running);
         let mut stats = guard(&self.stats);
@@ -135,8 +137,8 @@ impl Board {
     pub fn number_of(&self, id: &str) -> Option<usize> {
         guard(&self.running)
             .iter()
-            .find(|r| r.id == id)
-            .map(|r| r.num)
+            .find(|job| job.id == id)
+            .map(|job| job.num)
     }
 
     pub fn running(&self) -> Vec<Running> {
@@ -159,7 +161,7 @@ impl Board {
         };
         let job = running
             .iter_mut()
-            .find(|r| r.kind == kind && r.consent == from)?;
+            .find(|job| job.kind == kind && job.consent == from)?;
         job.consent = to;
         let num = job.num;
         drop(running);
@@ -170,7 +172,7 @@ impl Board {
         let num = self.consent_target(&event.request.kind, &event.step);
         let text = consent_line(event);
         match num {
-            Some(n) => console::line(&format!("{}  {text}", tag(n))),
+            Some(job_number) => console::line(&format!("{}  {text}", tag(job_number))),
             None => console::line(&text),
         }
     }
@@ -184,10 +186,10 @@ impl Board {
         if self.presence_gen.load(Ordering::SeqCst) != generation {
             return None;
         }
-        let mut v = guard(&self.viewers);
-        let text = presence_line(v.shown, v.latest)?;
-        v.shown = v.latest;
-        drop(v);
+        let mut viewers = guard(&self.viewers);
+        let text = presence_line(viewers.shown, viewers.latest)?;
+        viewers.shown = viewers.latest;
+        drop(viewers);
         Some(text)
     }
 
@@ -209,13 +211,15 @@ pub fn presence_line(before: usize, now: usize) -> Option<String> {
     }
     Some(match (before, now) {
         (0, 1) => "Someone opened your link.".to_string(),
-        (0, n) => format!("Your link was opened in {n} places."),
+        (0, count) => format!("Your link was opened in {count} places."),
         (_, 0) => {
             "The helper closed the page. The same link still works if they come back.".to_string()
         }
-        (b, n) if n > b => format!("Someone else opened your link. It's open in {n} places now."),
+        (previous, count) if count > previous => {
+            format!("Someone else opened your link. It's open in {count} places now.")
+        }
         (_, 1) => "One page was closed. Your link is still open in 1 place.".to_string(),
-        (_, n) => format!("One page was closed. Your link is still open in {n} places."),
+        (_, count) => format!("One page was closed. Your link is still open in {count} places."),
     })
 }
 
@@ -224,7 +228,10 @@ pub fn consent_line(event: &Event) -> String {
     match &event.step {
         Step::Asking => console::paint(
             Tone::Yellow,
-            "This would change your computer, so Handoff is asking you first. Look for the question on your screen.",
+            concat!(
+                "This would change your computer, so Handoff is asking you first. ",
+                "Look for the question on your screen."
+            ),
         ),
         Step::Allowed(term) => format!("You allowed it {}.", term.text()),
         Step::Denied => "You said no.".to_string(),
@@ -332,14 +339,14 @@ pub fn result_lines(
     let detail = shown_detail(ending, detail);
     let mut pieces: Vec<Piece> = head
         .split(' ')
-        .filter(|w| !w.is_empty())
-        .map(|w| Piece::new(w, Some(tone)))
+        .filter(|word| !word.is_empty())
+        .map(|word| Piece::new(word, Some(tone)))
         .collect();
     pieces.extend(
         detail
             .split(' ')
-            .filter(|w| !w.is_empty())
-            .map(|w| Piece::new(w, detail_tone)),
+            .filter(|word| !word.is_empty())
+            .map(|word| Piece::new(word, detail_tone)),
     );
     flow(&lead(num), &pieces, " ", width, RESULT_ROWS)
 }
@@ -379,7 +386,11 @@ fn join_words(parts: &[String]) -> String {
         0 => String::new(),
         1 => parts[0].clone(),
         2 => format!("{} and {}", parts[0], parts[1]),
-        n => format!("{}, and {}", parts[..n - 1].join(", "), parts[n - 1]),
+        count => format!(
+            "{}, and {}",
+            parts[..count - 1].join(", "),
+            parts[count - 1]
+        ),
     }
 }
 
@@ -423,16 +434,16 @@ fn flow(lead: &Piece, pieces: &[Piece], sep: &str, width: usize, max_rows: usize
     let sep_w = display_width(sep);
     let mut rows: Vec<String> = vec![paint_maybe(lead.tone, &lead.text)];
     let mut used = lead_w;
-    for (i, piece) in pieces.iter().enumerate() {
-        let joint = if i == 0 { "  " } else { sep };
-        let gap = if i == 0 { 2 } else { sep_w };
-        let w = display_width(&piece.text);
-        if used + gap + w <= width {
+    for (index, piece) in pieces.iter().enumerate() {
+        let joint = if index == 0 { "  " } else { sep };
+        let gap = if index == 0 { 2 } else { sep_w };
+        let piece_width = display_width(&piece.text);
+        if used + gap + piece_width <= width {
             if let Some(row) = rows.last_mut() {
                 row.push_str(joint);
                 row.push_str(&paint_maybe(piece.tone, &piece.text));
             }
-            used += gap + w;
+            used += gap + piece_width;
             continue;
         }
         for chunk in layout::wrap(&piece.text, room, room) {
@@ -473,7 +484,7 @@ pub fn command_lines(
         }
         None => pieces.push(Piece::new(&layout::clean_inline(kind), Some(Tone::Cyan))),
     }
-    pieces.extend(args.inline.iter().map(|a| Piece::new(a, None)));
+    pieces.extend(args.inline.iter().map(|arg| Piece::new(arg, None)));
     let mut rows = flow(&lead(num), &pieces, "  ", width, HEADER_ROWS);
     for (key, text) in &args.blocks {
         rows.extend(block_rows(key, text, width));
@@ -509,8 +520,8 @@ fn block_rows(key: &str, text: &str, width: usize) -> Vec<String> {
     let pad = " ".repeat(display_width(BODY_INDENT) + display_width(&key) + 2);
     let inner = width - pad.len();
     let folded = layout::fold(&lines, inner, VALUE_ROWS, 0);
-    for (i, row) in folded.rows.iter().enumerate() {
-        if i == 0 {
+    for (index, row) in folded.rows.iter().enumerate() {
+        if index == 0 {
             rows.push(format!(
                 "{BODY_INDENT}{}  {row}",
                 console::paint(Tone::Dim, &key)
@@ -531,13 +542,13 @@ fn short_key(key: &str, width: usize) -> String {
     let max = MAX_KEY.min(width / 4).max(1);
     let mut out = String::new();
     let mut used = 0;
-    for c in layout::clean_inline(key).chars() {
-        let w = console::char_width(c);
-        if used + w > max {
+    for character in layout::clean_inline(key).chars() {
+        let character_width = console::char_width(character);
+        if used + character_width > max {
             break;
         }
-        used += w;
-        out.push(c);
+        used += character_width;
+        out.push(character);
     }
     out
 }
@@ -567,7 +578,7 @@ pub fn copy_to_clipboard(text: &str) -> bool {
             .stdin
             .take()
             .is_some_and(|mut stdin| stdin.write_all(bytes).is_ok());
-        let waited = child.wait().is_ok_and(|s| s.success());
+        let waited = child.wait().is_ok_and(|status| status.success());
         wrote && waited
     }
     #[cfg(not(windows))]
@@ -596,31 +607,31 @@ mod tests {
 
     #[test]
     fn jobs_get_short_numbers_in_order() {
-        let b = Board::new("http://x/v/n1_a", false);
-        assert_eq!(b.begin("c_aa", "hw.cpu"), 1);
-        assert_eq!(b.begin("c_bb", "fs.read"), 2);
-        assert_eq!(b.number_of("c_bb"), Some(2));
-        assert_eq!(b.finish("c_aa", Ending::Done).unwrap().num, 1);
-        assert!(b.finish("c_aa", Ending::Done).is_none());
-        assert_eq!(b.running().len(), 1);
-        let s = b.stats();
-        assert_eq!((s.run, s.done), (2, 1));
+        let board = Board::new("http://x/v/n1_a", false);
+        assert_eq!(board.begin("c_aa", "hw.cpu"), 1);
+        assert_eq!(board.begin("c_bb", "fs.read"), 2);
+        assert_eq!(board.number_of("c_bb"), Some(2));
+        assert_eq!(board.finish("c_aa", Ending::Done).unwrap().num, 1);
+        assert!(board.finish("c_aa", Ending::Done).is_none());
+        assert_eq!(board.running().len(), 1);
+        let statistics = board.stats();
+        assert_eq!((statistics.run, statistics.done), (2, 1));
     }
 
     #[test]
     fn consent_lines_land_on_the_job_that_asked() {
         console::set_color(false);
-        let b = Board::new("l", false);
-        b.begin("c1", "fs.read");
-        b.begin("c2", "fs.delete");
-        b.begin("c3", "fs.delete");
-        assert_eq!(b.consent_target("fs.delete", &Step::Asking), Some(2));
+        let board = Board::new("l", false);
+        board.begin("c1", "fs.read");
+        board.begin("c2", "fs.delete");
+        board.begin("c3", "fs.delete");
+        assert_eq!(board.consent_target("fs.delete", &Step::Asking), Some(2));
         assert_eq!(
-            b.consent_target("fs.delete", &Step::Allowed(Term::Once)),
+            board.consent_target("fs.delete", &Step::Allowed(Term::Once)),
             Some(2)
         );
-        assert_eq!(b.consent_target("fs.delete", &Step::Asking), Some(3));
-        assert_eq!(b.consent_target("proc.kill", &Step::Asking), None);
+        assert_eq!(board.consent_target("fs.delete", &Step::Asking), Some(3));
+        assert_eq!(board.consent_target("proc.kill", &Step::Asking), None);
     }
 
     #[test]
@@ -678,17 +689,17 @@ mod tests {
 
     #[test]
     fn presence_waits_for_the_count_to_settle() {
-        let b = Board::new("l", false);
-        let first = b.see_viewers(1);
-        let second = b.see_viewers(0);
-        assert_eq!(b.settle_viewers(first), None);
-        assert_eq!(b.settle_viewers(second), None);
-        let third = b.see_viewers(1);
+        let board = Board::new("l", false);
+        let first = board.see_viewers(1);
+        let second = board.see_viewers(0);
+        assert_eq!(board.settle_viewers(first), None);
+        assert_eq!(board.settle_viewers(second), None);
+        let third = board.see_viewers(1);
         assert_eq!(
-            b.settle_viewers(third).unwrap(),
+            board.settle_viewers(third).unwrap(),
             "Someone opened your link."
         );
-        assert_eq!(b.settle_viewers(third), None);
+        assert_eq!(board.settle_viewers(third), None);
     }
 
     fn auto_declined() -> String {
@@ -793,8 +804,8 @@ mod tests {
         );
     }
 
-    fn view(v: serde_json::Value) -> ArgView {
-        let serde_json::Value::Object(map) = v else {
+    fn view(value: serde_json::Value) -> ArgView {
+        let serde_json::Value::Object(map) = value else {
             panic!("view takes a JSON object");
         };
         crate::cmd::summary::describe_args(&map)
@@ -845,8 +856,8 @@ mod tests {
     #[test]
     fn long_scripts_show_twelve_rows_and_a_count() {
         console::set_color(false);
-        let script: String = (1..=30).fold(String::new(), |mut out, i| {
-            writeln!(out, "Write-Output {i}").expect("writing to a String cannot fail");
+        let script: String = (1..=30).fold(String::new(), |mut out, index| {
+            writeln!(out, "Write-Output {index}").expect("writing to a String cannot fail");
             out
         });
         let rows = command_lines(
@@ -877,7 +888,7 @@ mod tests {
         for row in &rows[2..] {
             assert!(row.starts_with("        "));
         }
-        let joined: String = rows[1..].iter().map(|r| r.replace(' ', "")).collect();
+        let joined: String = rows[1..].iter().map(|row| row.replace(' ', "")).collect();
         assert_eq!(joined, format!("path{path}"));
     }
 
@@ -889,15 +900,22 @@ mod tests {
             elapsed_ms: 1200,
             ..Outcome::default()
         };
-        let detail = "Get-WinEvent : There is not an event log on the localhost computer that matches System. At line:1 char:1";
+        let detail = concat!(
+            "Get-WinEvent : There is not an event log on the localhost computer ",
+            "that matches System. At line:1 char:1"
+        );
         let rows = result_lines(2, &out, Ending::Failed, false, detail, 40);
         assert!(rows.len() > 2);
         assert!(rows[0].starts_with("#2  Failed after 1.2 s: Get-WinEvent"));
         for row in &rows[1..] {
             assert!(row.starts_with("    ") && !row.starts_with("     "));
         }
-        assert!(rows.iter().all(|r| display_width(r) <= 40));
-        let joined = rows.iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+        assert!(rows.iter().all(|row| display_width(row) <= 40));
+        let joined = rows
+            .iter()
+            .map(|row| row.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
         assert_eq!(joined, format!("#2  Failed after 1.2 s: {detail}"));
     }
 
@@ -922,18 +940,38 @@ mod tests {
     #[test]
     fn no_input_makes_a_line_wider_than_the_console() {
         console::set_color(false);
-        let huge: String = (1..=2000).fold(String::new(), |mut out, i| {
-            write!(out, "Write-Output {i}\r\n").expect("writing to a String cannot fail");
+        let huge: String = (1..=2000).fold(String::new(), |mut out, index| {
+            write!(out, "Write-Output {index}\r\n").expect("writing to a String cannot fail");
             out
         });
         let samples = [
             serde_json::json!({ "script": huge }),
             serde_json::json!({ "script": "x".repeat(10_000) }),
-            serde_json::json!({ "script": format!("{}\n{}", "网络诊断".repeat(300), "🚀✅🔥".repeat(200)) }),
-            serde_json::json!({ "script": "\u{1b}[31mred\u{1b}[0m\r\n\u{1b}]0;title\u{7}x\u{8}\u{202E}y\n\t\t\tz".repeat(50) }),
-            serde_json::json!({ "path": "p".repeat(5000), "target": "网".repeat(2000), "url": "u/".repeat(3000) }),
+            serde_json::json!({
+                "script": format!("{}\n{}", "网络诊断".repeat(300), "🚀✅🔥".repeat(200))
+            }),
+            serde_json::json!({
+                "script": concat!(
+                    "\u{1b}[31mred\u{1b}[0m\r\n\u{1b}]0;title\u{7}",
+                    "x\u{8}\u{202E}y\n\t\t\tz"
+                )
+                .repeat(50)
+            }),
+            serde_json::json!({
+                "path": "p".repeat(5000),
+                "target": "网".repeat(2000),
+                "url": "u/".repeat(3000)
+            }),
             serde_json::json!({ "k".repeat(500): "v".repeat(500) }),
-            serde_json::json!({ "path": "a b", "target": "c", "name": "d", "query": "q", "host": "h", "pid": 1, "key": "k" }),
+            serde_json::json!({
+                "path": "a b",
+                "target": "c",
+                "name": "d",
+                "query": "q",
+                "host": "h",
+                "pid": 1,
+                "key": "k"
+            }),
         ];
         for columns in [40, 80, 120, 400] {
             let width = console::body_width_for(columns);
@@ -966,8 +1004,8 @@ mod tests {
             ] {
                 let rows = result_lines(7, &out, Ending::Failed, false, &detail, width);
                 assert!(rows.len() <= RESULT_ROWS);
-                assert!(rows.iter().all(|r| display_width(r) <= width));
-                assert!(rows.iter().all(|r| !r.contains('\u{1b}')));
+                assert!(rows.iter().all(|row| display_width(row) <= width));
+                assert!(rows.iter().all(|row| !row.contains('\u{1b}')));
             }
         }
     }

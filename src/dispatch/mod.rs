@@ -66,12 +66,12 @@ impl Ctx {
     }
 }
 
-pub fn handler<F, Fut>(f: F) -> Handler
+pub fn handler<F, Fut>(function: F) -> Handler
 where
     F: Fn(Ctx, Args) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = CapResult> + Send + 'static,
 {
-    Arc::new(move |ctx, args| Box::pin(f(ctx, args)))
+    Arc::new(move |ctx, args| Box::pin(function(ctx, args)))
 }
 
 pub struct Shown {
@@ -80,11 +80,15 @@ pub struct Shown {
 }
 
 #[must_use]
-pub fn hidden_char(c: char) -> bool {
+pub fn hidden_char(character: char) -> bool {
     matches!(
-        c,
-        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-    ) || (c.is_control() && c != '\n' && c != '\t')
+        character,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    ) || (character.is_control() && character != '\n' && character != '\t')
 }
 
 #[must_use]
@@ -94,15 +98,19 @@ pub fn for_display(text: &str, max_chars: usize, max_lines: usize) -> Shown {
     let mut lines = 1usize;
     let mut space_run = 0usize;
     let mut cut = false;
-    for c in text.chars() {
-        let c = match c {
+    for raw_character in text.chars() {
+        let character = match raw_character {
             '\t' => ' ',
             '\u{2028}' | '\u{2029}' => '\n',
-            c if hidden_char(c) => continue,
-            c => c,
+            character if hidden_char(character) => continue,
+            character => character,
         };
-        let c = if c == '\n' && max_lines <= 1 { ' ' } else { c };
-        if c == '\n' {
+        let character = if character == '\n' && max_lines <= 1 {
+            ' '
+        } else {
+            character
+        };
+        if character == '\n' {
             space_run = 0;
             while out.ends_with(' ') {
                 out.pop();
@@ -116,7 +124,7 @@ pub fn for_display(text: &str, max_chars: usize, max_lines: usize) -> Shown {
                 break;
             }
             lines += 1;
-        } else if c == ' ' {
+        } else if character == ' ' {
             space_run += 1;
             if space_run > 8 {
                 continue;
@@ -128,7 +136,7 @@ pub fn for_display(text: &str, max_chars: usize, max_lines: usize) -> Shown {
             cut = true;
             break;
         }
-        out.push(c);
+        out.push(character);
         chars += 1;
     }
     let kept = out.trim_end().len();
@@ -168,13 +176,13 @@ impl Router {
         Router::default()
     }
 
-    pub fn register(&mut self, kind: &str, h: Handler) {
-        self.handlers.insert(kind.to_string(), h);
+    pub fn register(&mut self, kind: &str, handler_fn: Handler) {
+        self.handlers.insert(kind.to_string(), handler_fn);
         self.specs.insert(kind.to_string(), Spec::plain(kind));
     }
 
-    pub fn register_spec(&mut self, spec: Spec, h: Handler) {
-        self.handlers.insert(spec.kind.clone(), h);
+    pub fn register_spec(&mut self, spec: Spec, handler_fn: Handler) {
+        self.handlers.insert(spec.kind.clone(), handler_fn);
         self.specs.insert(spec.kind.clone(), spec);
     }
 
@@ -187,7 +195,7 @@ impl Router {
     pub fn specs(&self) -> Vec<Spec> {
         self.handlers
             .keys()
-            .filter_map(|k| self.specs.get(k).cloned())
+            .filter_map(|kind| self.specs.get(kind).cloned())
             .collect()
     }
 
@@ -206,7 +214,7 @@ impl Router {
     async fn run(&self, ctx: Ctx, kind: &str, args: Args) -> Outcome {
         let t0 = Instant::now();
         let elapsed = |t0: Instant| crate::util::millis_i64(t0.elapsed());
-        let Some(h) = self.handlers.get(kind).cloned() else {
+        let Some(handler_fn) = self.handlers.get(kind).cloned() else {
             return Outcome {
                 error: format!("unknown kind: {kind}"),
                 elapsed_ms: elapsed(t0),
@@ -248,7 +256,7 @@ impl Router {
         }
 
         let cancel = ctx.cancel.clone();
-        let mut task = AbortOnDrop(tokio::spawn(async move { h(ctx, args).await }));
+        let mut task = AbortOnDrop(tokio::spawn(async move { handler_fn(ctx, args).await }));
         let joined = tokio::select! {
             biased;
             joined = &mut task.0 => joined,
@@ -283,10 +291,10 @@ impl Router {
             Err(join_err) => {
                 let panic_text = match join_err.try_into_panic() {
                     Ok(payload) => {
-                        if let Some(s) = payload.downcast_ref::<&str>() {
-                            (*s).to_string()
-                        } else if let Some(s) = payload.downcast_ref::<String>() {
-                            s.clone()
+                        if let Some(text) = payload.downcast_ref::<&str>() {
+                            (*text).to_string()
+                        } else if let Some(text) = payload.downcast_ref::<String>() {
+                            text.clone()
                         } else {
                             "panic".to_string()
                         }
@@ -314,8 +322,8 @@ mod tests {
         handler(|_, _| async { Ok(Value::Null) })
     }
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     fn list_spec() -> Spec {
@@ -338,8 +346,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancelled_command_returns_without_waiting_for_its_handler() {
-        let mut r = Router::new();
-        r.register(
+        let mut router = Router::new();
+        router.register(
             "stuck",
             handler(|_, _| async {
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -347,13 +355,15 @@ mod tests {
             }),
         );
         let cancel = CancellationToken::new();
-        let c = cancel.clone();
+        let cancel_clone = cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            c.cancel();
+            cancel_clone.cancel();
         });
         let started = Instant::now();
-        let out = r.dispatch(Ctx::new(cancel), "stuck", Args::new()).await;
+        let out = router
+            .dispatch(Ctx::new(cancel), "stuck", Args::new())
+            .await;
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(!out.ok);
         assert_eq!(out.error, "command cancelled");
@@ -361,10 +371,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_finished_command_keeps_its_result() {
-        let mut r = Router::new();
-        r.register("quick", handler(|_, _| async { Ok(json!("done")) }));
+        let mut router = Router::new();
+        router.register("quick", handler(|_, _| async { Ok(json!("done")) }));
         let cancel = CancellationToken::new();
-        let out = r
+        let out = router
             .dispatch(Ctx::new(cancel.clone()), "quick", Args::new())
             .await;
         cancel.cancel();
@@ -381,11 +391,11 @@ mod tests {
         );
         assert_eq!(shown.text, "abcde[31mfghij");
         assert!(!shown.cut);
-        for c in [
+        for character in [
             '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
             '\u{2068}', '\u{2069}',
         ] {
-            assert_eq!(for_display(&format!("x{c}y"), 10, 1).text, "xy");
+            assert_eq!(for_display(&format!("x{character}y"), 10, 1).text, "xy");
         }
     }
 
@@ -417,21 +427,21 @@ mod tests {
 
     #[test]
     fn router_kinds_returns_sorted_kinds() {
-        let mut r = Router::new();
-        r.register("sys.uptime", noop());
-        r.register("fs.read", noop());
-        r.register("net.ping", noop());
-        assert_eq!(r.kinds(), vec!["fs.read", "net.ping", "sys.uptime"]);
+        let mut router = Router::new();
+        router.register("sys.uptime", noop());
+        router.register("fs.read", noop());
+        router.register("net.ping", noop());
+        assert_eq!(router.kinds(), vec!["fs.read", "net.ping", "sys.uptime"]);
     }
 
     #[tokio::test]
     async fn dispatch_returns_outcome_for_handler_error() {
-        let mut r = Router::new();
-        r.register(
+        let mut router = Router::new();
+        router.register(
             "boom",
             handler(|_, _| async { Err("context canceled".into()) }),
         );
-        let out = r.dispatch(Ctx::default(), "boom", Args::new()).await;
+        let out = router.dispatch(Ctx::default(), "boom", Args::new()).await;
         assert!(!out.ok && !out.error.is_empty());
     }
 
@@ -445,15 +455,15 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_recovers_handler_panic() {
-        let mut r = Router::new();
-        r.register(
+        let mut router = Router::new();
+        router.register(
             "panic",
             handler(|_, _| async {
                 assert!(std::hint::black_box(false), "nil deref in a capability");
                 Ok(Value::Null)
             }),
         );
-        let out = r.dispatch(Ctx::default(), "panic", Args::new()).await;
+        let out = router.dispatch(Ctx::default(), "panic", Args::new()).await;
         assert!(!out.ok);
         assert!(
             out.error.contains("nil deref in a capability"),
@@ -464,20 +474,20 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_binds_before_handler() {
-        let mut r = Router::new();
+        let mut router = Router::new();
         let seen = Arc::new(Mutex::new(Value::Null));
         let seen_in = Arc::clone(&seen);
-        r.register_spec(
+        router.register_spec(
             list_spec(),
-            handler(move |_, a| {
+            handler(move |_, args_map| {
                 let seen = Arc::clone(&seen_in);
                 async move {
-                    *seen.lock().unwrap() = a["limit"].clone();
+                    *seen.lock().unwrap() = args_map["limit"].clone();
                     Ok(json!("ok"))
                 }
             }),
         );
-        let out = r
+        let out = router
             .dispatch(Ctx::default(), "app.list", args(json!({"max_results": 7})))
             .await;
         assert!(out.ok, "{}", out.error);
@@ -486,10 +496,10 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_surfaces_bind_error_without_calling_handler() {
-        let mut r = Router::new();
+        let mut router = Router::new();
         let called = Arc::new(AtomicBool::new(false));
         let called_in = Arc::clone(&called);
-        r.register_spec(
+        router.register_spec(
             list_spec(),
             handler(move |_, _| {
                 let called = Arc::clone(&called_in);
@@ -499,7 +509,7 @@ mod tests {
                 }
             }),
         );
-        let out = r
+        let out = router
             .dispatch(Ctx::default(), "app.list", args(json!({"limit": "nope"})))
             .await;
         assert!(!out.ok);
@@ -508,9 +518,9 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_carries_clamps_and_ignores() {
-        let mut r = Router::new();
-        r.register_spec(list_spec(), handler(|_, _| async { Ok(json!("ok")) }));
-        let out = r
+        let mut router = Router::new();
+        router.register_spec(list_spec(), handler(|_, _| async { Ok(json!("ok")) }));
+        let out = router
             .dispatch(
                 Ctx::default(),
                 "app.list",
@@ -524,8 +534,8 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_unpacks_failure_detail() {
-        let mut r = Router::new();
-        r.register(
+        let mut router = Router::new();
+        router.register(
             "ps.exec",
             handler(|_, _| async {
                 Err(Failure {
@@ -537,7 +547,9 @@ mod tests {
                 .into())
             }),
         );
-        let out = r.dispatch(Ctx::default(), "ps.exec", Args::new()).await;
+        let out = router
+            .dispatch(Ctx::default(), "ps.exec", Args::new())
+            .await;
         assert!(!out.ok);
         assert_eq!(out.error, "powershell exited 3");
         let detail = out.detail.expect("detail");
@@ -547,20 +559,20 @@ mod tests {
 
     #[tokio::test]
     async fn register_without_spec_leaves_args_untouched() {
-        let mut r = Router::new();
+        let mut router = Router::new();
         let got = Arc::new(Mutex::new(Value::Null));
         let got_in = Arc::clone(&got);
-        r.register(
+        router.register(
             "legacy.kind",
-            handler(move |_, a| {
+            handler(move |_, args_map| {
                 let got = Arc::clone(&got_in);
                 async move {
-                    *got.lock().unwrap() = a["anything"].clone();
+                    *got.lock().unwrap() = args_map["anything"].clone();
                     Ok(Value::Null)
                 }
             }),
         );
-        let out = r
+        let out = router
             .dispatch(
                 Ctx::default(),
                 "legacy.kind",
@@ -573,20 +585,20 @@ mod tests {
 
     #[tokio::test]
     async fn consent_minutes_reaches_the_ctx_and_never_the_capability() {
-        let mut r = Router::new();
+        let mut router = Router::new();
         let got = Arc::new(Mutex::new(None));
         let got_in = Arc::clone(&got);
-        r.register_spec(
+        router.register_spec(
             list_spec(),
-            handler(move |ctx: Ctx, a: Args| {
+            handler(move |ctx: Ctx, args_map: Args| {
                 let got = Arc::clone(&got_in);
                 async move {
-                    *got.lock().unwrap() = Some((ctx.consent, a));
+                    *got.lock().unwrap() = Some((ctx.consent, args_map));
                     Ok(Value::Null)
                 }
             }),
         );
-        let out = r
+        let out = router
             .dispatch(
                 Ctx::default(),
                 "app.list",
@@ -600,15 +612,15 @@ mod tests {
         assert!(!seen.contains_key("consent_minutes"));
         assert_eq!(seen["limit"], json!(5));
 
-        r.register(
+        router.register(
             "legacy.kind",
-            handler(|ctx: Ctx, a: Args| async move {
-                assert!(a.is_empty());
+            handler(|ctx: Ctx, args_map: Args| async move {
+                assert!(args_map.is_empty());
                 assert_eq!(ctx.consent, Ask::Once);
                 Ok(Value::Null)
             }),
         );
-        let out = r
+        let out = router
             .dispatch(
                 Ctx::default(),
                 "legacy.kind",
@@ -620,18 +632,18 @@ mod tests {
 
     #[tokio::test]
     async fn bad_consent_minutes_stop_the_command_before_it_runs() {
-        let mut r = Router::new();
+        let mut router = Router::new();
         let called = Arc::new(AtomicBool::new(false));
-        let c = Arc::clone(&called);
-        r.register(
+        let called_flag = Arc::clone(&called);
+        router.register(
             "ps.exec",
             handler(move |_, _| {
-                c.store(true, Ordering::SeqCst);
+                called_flag.store(true, Ordering::SeqCst);
                 async { Ok(Value::Null) }
             }),
         );
         for bad in [json!(-5), json!(241), json!(2.5), json!("10")] {
-            let out = r
+            let out = router
                 .dispatch(
                     Ctx::default(),
                     "ps.exec",
@@ -649,11 +661,11 @@ mod tests {
 
     #[test]
     fn specs_cover_every_registered_kind() {
-        let mut r = Router::new();
-        r.register("a.one", noop());
-        r.register_spec(list_spec(), noop());
-        let specs = r.specs();
-        assert_eq!(specs.len(), r.kinds().len());
+        let mut router = Router::new();
+        router.register("a.one", noop());
+        router.register_spec(list_spec(), noop());
+        let specs = router.specs();
+        assert_eq!(specs.len(), router.kinds().len());
         assert_eq!(specs[0].kind, "a.one");
         assert_eq!(specs[1].kind, "app.list");
     }

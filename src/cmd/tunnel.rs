@@ -25,13 +25,13 @@ pub const PORT_SCAN_RANGE: u32 = 20;
 pub const USAGE: &str =
     "usage: handoff tunnel <connect-token> [--local-port PORT] [--relay URL] [--http-host HOST]";
 
-fn short_sid(t: &str) -> &str {
-    t.get(..11).unwrap_or(t)
+fn short_sid(token: &str) -> &str {
+    token.get(..11).unwrap_or(token)
 }
 
 pub fn tunnel(args: &[String]) -> i32 {
     let opts = match parse_tunnel_args(args) {
-        Ok(o) => o,
+        Ok(parsed) => parsed,
         Err(err) => {
             crate::errln!("handoff tunnel: {err}");
             crate::errln!("{USAGE}");
@@ -47,7 +47,7 @@ pub fn tunnel(args: &[String]) -> i32 {
     );
 
     let ws_url = match tunnel_ws_url(&opts.relay, &opts.token) {
-        Ok(u) => u,
+        Ok(url) => url,
         Err(err) => {
             crate::errln!("handoff tunnel: {err}");
             return 1;
@@ -55,7 +55,7 @@ pub fn tunnel(args: &[String]) -> i32 {
     };
 
     let listener = match bind_local_listener(opts.local_port, opts.port_explicit) {
-        Ok(l) => l,
+        Ok(bound) => bound,
         Err(err) => {
             crate::errln!("could not bind local port: {err}");
             if !opts.port_explicit {
@@ -68,7 +68,7 @@ pub fn tunnel(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let bound_port = listener.local_addr().map_or(0, |a| a.port());
+    let bound_port = listener.local_addr().map_or(0, |address| address.port());
     if bound_port != opts.local_port {
         crate::outln!(
             "port {} was busy, using {} instead",
@@ -293,17 +293,19 @@ mod tests {
 
     #[test]
     fn wire_frame_accepts_relay_nulls() {
-        let frame: WireFrame = serde_json::from_str(
-            r#"{"kind":"data","tunnel_id":"tn1","stream_id":"s_1","data_base64":"b2s=","reason":null,"message":null}"#,
-        )
+        let frame: WireFrame = serde_json::from_str(concat!(
+            r#"{"kind":"data","tunnel_id":"tn1","stream_id":"s_1","#,
+            r#""data_base64":"b2s=","reason":null,"message":null}"#
+        ))
         .unwrap();
         assert_eq!(frame.kind, "data");
         assert_eq!(frame.stream_id, "s_1");
         assert_eq!(frame.data_base64, "b2s=");
         assert_eq!(frame.reason, "");
-        let ready: WireFrame = serde_json::from_str(
-            r#"{"kind":"tunnel_ready","tunnel_id":"tn1","host_addr":"127.0.0.1","host_port":null}"#,
-        )
+        let ready: WireFrame = serde_json::from_str(concat!(
+            r#"{"kind":"tunnel_ready","tunnel_id":"tn1","#,
+            r#""host_addr":"127.0.0.1","host_port":null}"#
+        ))
         .unwrap();
         assert_eq!(ready.host_port, 0);
     }
@@ -313,7 +315,12 @@ mod tests {
         let id = new_stream_id();
         assert!(id.starts_with("s_"), "{id}");
         assert_eq!(id.len(), 18, "{id}");
-        assert!(id[2..].chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+        assert!(
+            id[2..]
+                .chars()
+                .all(|character| character.is_ascii_hexdigit()),
+            "{id}"
+        );
         assert_ne!(new_stream_id(), new_stream_id());
     }
 
@@ -404,8 +411,8 @@ mod tests {
                 let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
                     continue;
                 };
-                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                tokio::spawn(handler(n, ws));
+                let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(handler(count, ws));
             }
         });
         (url, dials, handle)
@@ -413,8 +420,13 @@ mod tests {
 
     fn ready_frame() -> Message {
         Message::text(
-            serde_json::json!({"kind": "tunnel_ready", "tunnel_id": "tn1", "host_addr": "127.0.0.1", "host_port": 80})
-                .to_string(),
+            serde_json::json!({
+                "kind": "tunnel_ready",
+                "tunnel_id": "tn1",
+                "host_addr": "127.0.0.1",
+                "host_port": 80
+            })
+            .to_string(),
         )
     }
 
@@ -430,12 +442,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sessions_reconnect_after_relay_drop() {
-        let (url, dials, server) = ws_server(|n, mut ws| async move {
+        let (url, dials, server) = ws_server(|dial_number, mut ws| async move {
+            use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+            use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
             let _ = ws.send(ready_frame()).await;
-            if n < 3 {
+            if dial_number < 3 {
                 let _ = ws
-                    .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Error,
+                    .close(Some(CloseFrame {
+                        code: CloseCode::Error,
                         reason: "drop".into(),
                     }))
                     .await;
@@ -526,9 +540,19 @@ mod tests {
                         let sid = frame["stream_id"].as_str().unwrap().to_string();
                         let body = base64::engine::general_purpose::STANDARD
                             .encode(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-                        let reply = serde_json::json!({"kind": "data", "tunnel_id": "tn1", "stream_id": sid, "data_base64": body});
+                        let reply = serde_json::json!({
+                            "kind": "data",
+                            "tunnel_id": "tn1",
+                            "stream_id": sid,
+                            "data_base64": body
+                        });
                         let _ = ws.send(Message::text(reply.to_string())).await;
-                        let close = serde_json::json!({"kind": "stream_close", "tunnel_id": "tn1", "stream_id": sid, "reason": "eof"});
+                        let close = serde_json::json!({
+                            "kind": "stream_close",
+                            "tunnel_id": "tn1",
+                            "stream_id": sid,
+                            "reason": "eof"
+                        });
                         let _ = ws.send(Message::text(close.to_string())).await;
                     }
                 }
@@ -582,7 +606,7 @@ mod tests {
             let asked = zwire::offers_zstd(
                 req.headers()
                     .get(zwire::HEADER)
-                    .and_then(|v| v.to_str().ok()),
+                    .and_then(|value| value.to_str().ok()),
             );
             if asked {
                 resp.headers_mut()
@@ -605,15 +629,23 @@ mod tests {
                 .unwrap();
             let mut zip = Packer::new(3).unwrap();
             let mut unzip = Unpacker::new(READ_LIMIT).unwrap();
-            let mut send =
-                |v: serde_json::Value| Message::binary(zip.pack(v.to_string().as_bytes()).unwrap());
+            let mut send = |value: serde_json::Value| {
+                Message::binary(zip.pack(value.to_string().as_bytes()).unwrap())
+            };
             let _ = ws
-                .send(send(serde_json::json!({"kind": "tunnel_ready", "tunnel_id": "tn1", "host_addr": "127.0.0.1", "host_port": 80})))
+                .send(send(serde_json::json!({
+                    "kind": "tunnel_ready",
+                    "tunnel_id": "tn1",
+                    "host_addr": "127.0.0.1",
+                    "host_port": 80
+                })))
                 .await;
             while let Some(Ok(msg)) = ws.next().await {
-                let Message::Binary(b) = msg else { continue };
+                let Message::Binary(bytes) = msg else {
+                    continue;
+                };
                 let frame: serde_json::Value =
-                    serde_json::from_slice(&unzip.unpack(&b).unwrap()).unwrap();
+                    serde_json::from_slice(&unzip.unpack(&bytes).unwrap()).unwrap();
                 record.lock().unwrap().push(frame.clone());
                 if frame["kind"] == "data" {
                     let sid = frame["stream_id"].as_str().unwrap().to_string();
@@ -623,10 +655,20 @@ mod tests {
 ",
                     );
                     let _ = ws
-                        .send(send(serde_json::json!({"kind": "data", "tunnel_id": "tn1", "stream_id": sid, "data_base64": body})))
+                        .send(send(serde_json::json!({
+                            "kind": "data",
+                            "tunnel_id": "tn1",
+                            "stream_id": sid,
+                            "data_base64": body
+                        })))
                         .await;
                     let _ = ws
-                        .send(send(serde_json::json!({"kind": "stream_close", "tunnel_id": "tn1", "stream_id": sid, "reason": "eof"})))
+                        .send(send(serde_json::json!({
+                            "kind": "stream_close",
+                            "tunnel_id": "tn1",
+                            "stream_id": sid,
+                            "reason": "eof"
+                        })))
                         .await;
                 }
             }
@@ -666,7 +708,7 @@ Host: 127.0.0.1
             .lock()
             .unwrap()
             .iter()
-            .map(|f| f["kind"].as_str().unwrap_or("").to_string())
+            .map(|frame| frame["kind"].as_str().unwrap_or("").to_string())
             .collect();
         assert_eq!(&kinds[..2], ["stream_open", "data"]);
 

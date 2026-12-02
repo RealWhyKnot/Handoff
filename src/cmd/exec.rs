@@ -38,14 +38,17 @@ const EXEC_FLAGS: [Def; 5] = [
     ),
 ];
 
-const USAGE: &str = "usage: handoff exec <view-url-or-token> <kind> [--arg k=v]...\n       handoff exec --describe <kind>";
+const USAGE: &str = concat!(
+    "usage: handoff exec <view-url-or-token> <kind> [--arg k=v]...\n",
+    "       handoff exec --describe <kind>"
+);
 
 pub(super) type Reply = Map<String, Value>;
 
 #[must_use]
 pub fn exec(args: &[String]) -> i32 {
     let (opts, parsed) = match parse_options("exec", args, &EXEC_FLAGS) {
-        Ok(v) => v,
+        Ok(parsed_args) => parsed_args,
         Err(FlagError::Help) => return 0,
         Err(err) => {
             crate::errln!("{err}");
@@ -93,7 +96,7 @@ pub fn exec(args: &[String]) -> i32 {
     }
 
     let mut payload = match build_exec_payload(&rest[1], &pairs, &args_json) {
-        Ok(p) => p,
+        Ok(built) => built,
         Err(err) => {
             crate::errln!("{err}");
             return EXIT_USAGE;
@@ -109,7 +112,7 @@ pub fn exec(args: &[String]) -> i32 {
         started + result_wait(timeout),
     ));
     let (body, status) = match result {
-        Ok(v) => v,
+        Ok(outcome) => outcome,
         Err(err) => {
             crate::errln!("request failed: {}", plain_error(&err));
             return 1;
@@ -200,13 +203,15 @@ mod tests {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
                     let header_end = loop {
-                        let n = stream.read(&mut chunk).unwrap_or(0);
-                        if n == 0 {
+                        let bytes_read = stream.read(&mut chunk).unwrap_or(0);
+                        if bytes_read == 0 {
                             return;
                         }
-                        buf.extend_from_slice(&chunk[..n]);
-                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break i + 4;
+                        buf.extend_from_slice(&chunk[..bytes_read]);
+                        if let Some(position) =
+                            buf.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            break position + 4;
                         }
                     };
                     let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
@@ -215,24 +220,29 @@ mod tests {
                     let path = first.next().unwrap_or("").to_string();
                     let length: usize = head
                         .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse().ok())?
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())?
                         })
                         .unwrap_or(0);
                     while buf.len() < header_end + length {
-                        let n = stream.read(&mut chunk).unwrap_or(0);
-                        if n == 0 {
+                        let bytes_read = stream.read(&mut chunk).unwrap_or(0);
+                        if bytes_read == 0 {
                             break;
                         }
-                        buf.extend_from_slice(&chunk[..n]);
+                        buf.extend_from_slice(&chunk[..bytes_read]);
                     }
                     let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
                     let (status, body) = responder(&Request { method, path, body });
                     let reply = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
+                        concat!(
+                            "HTTP/1.1 {} X\r\nContent-Type: application/json\r\n",
+                            "Content-Length: {}\r\nConnection: close\r\n\r\n{}"
+                        ),
+                        status,
+                        body.len(),
+                        body
                     );
                     let _ = stream.write_all(reply.as_bytes());
                 });
@@ -545,20 +555,23 @@ mod tests {
         quiet_env();
         let saw_cmd = Arc::new(AtomicUsize::new(0));
         let saw_result = Arc::new(AtomicUsize::new(0));
-        let (c, r) = (Arc::clone(&saw_cmd), Arc::clone(&saw_result));
+        let (command_count, result_count) = (Arc::clone(&saw_cmd), Arc::clone(&saw_result));
         let relay = serve(Arc::new(move |req| {
             let path = req.path.split('?').next().unwrap_or("").to_string();
             if path.ends_with("/run") {
                 (404, r#"{"error":"Not Found"}"#.into())
             } else if path.ends_with("/cmd") {
-                c.fetch_add(1, Ordering::SeqCst);
+                command_count.fetch_add(1, Ordering::SeqCst);
                 (200, r#"{"command_id":"c_fallback"}"#.into())
             } else if path.contains("/cmd/c_fallback") {
-                r.fetch_add(1, Ordering::SeqCst);
+                result_count.fetch_add(1, Ordering::SeqCst);
                 (
                     200,
-                    r#"{"id":"c_fallback","payload":{"id":"c_fallback","ok":true,"result":{"up":1},"elapsed_ms":7}}"#
-                        .into(),
+                    concat!(
+                        r#"{"id":"c_fallback","payload":{"id":"c_fallback","ok":true,"#,
+                        r#""result":{"up":1},"elapsed_ms":7}}"#
+                    )
+                    .into(),
                 )
             } else {
                 (404, String::new())
@@ -579,10 +592,10 @@ mod tests {
     fn exec_does_not_fall_back_for_an_unknown_session() {
         quiet_env();
         let cmd_calls = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&cmd_calls);
+        let command_count = Arc::clone(&cmd_calls);
         let relay = serve(Arc::new(move |req| {
             if req.path.ends_with("/cmd") {
-                c.fetch_add(1, Ordering::SeqCst);
+                command_count.fetch_add(1, Ordering::SeqCst);
             }
             (404, r#"{"error":"unknown view token"}"#.into())
         }));
@@ -704,12 +717,12 @@ mod tests {
     #[test]
     fn array_results_print_as_a_table() {
         console::set_color(false);
-        let t = render_table(&json!([
+        let table = render_table(&json!([
             {"Name": "explorer.exe", "Id": 4120},
             {"Name": "svchost.exe", "Id": 900, "Extra": true}
         ]))
         .unwrap();
-        let lines: Vec<&str> = t.lines().collect();
+        let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines[0], "Id    Name          Extra");
         assert_eq!(lines[2], "4120  explorer.exe");
         assert_eq!(lines[3], "900   svchost.exe   true");
@@ -718,13 +731,13 @@ mod tests {
     #[test]
     fn objects_with_one_list_print_their_fields_then_a_table() {
         console::set_color(false);
-        let t = render_table(&json!({
+        let table = render_table(&json!({
             "count": 1,
             "entries": [{"name": "a.txt", "size": 5}]
         }))
         .unwrap();
         assert_eq!(
-            t,
+            table,
             "count    1\n\nentries:\nname   size\n-----  ----\na.txt  5"
         );
         assert!(render_table(&json!({"a": 1})).is_none());
@@ -737,12 +750,12 @@ mod tests {
         let _guard = SessionGuard::new();
         console::set_color(false);
         let specs = local_specs();
-        let delete = specs.iter().find(|s| s.kind == "fs.delete").unwrap();
+        let delete = specs.iter().find(|spec| spec.kind == "fs.delete").unwrap();
         let text = describe_spec(delete);
         assert!(text.contains("This changes the computer."), "{text}");
         assert!(text.contains("for the next 15 minutes"), "{text}");
         assert!(text.contains("path"), "{text}");
-        let cpu = specs.iter().find(|s| s.kind == "hw.cpu").unwrap();
+        let cpu = specs.iter().find(|spec| spec.kind == "hw.cpu").unwrap();
         let text = describe_spec(cpu);
         assert!(text.contains("This only reads information."), "{text}");
         assert!(text.contains("It takes no arguments."), "{text}");

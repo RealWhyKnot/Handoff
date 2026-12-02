@@ -332,7 +332,7 @@ pub fn format_release_notes(body: &str) -> Option<String> {
     let trimmed = body.trim();
     let is_placeholder = trimmed
         .strip_prefix("Release ")
-        .is_some_and(|r| !r.trim().is_empty() && !r.trim().contains(char::is_whitespace));
+        .is_some_and(|rest| !rest.trim().is_empty() && !rest.trim().contains(char::is_whitespace));
     if trimmed.is_empty() || is_placeholder {
         return None;
     }
@@ -348,8 +348,8 @@ pub fn format_release_notes(body: &str) -> Option<String> {
         let trimmed_raw = raw.trim();
         let unindented = strip_up_to_three_spaces(raw);
         let is_rule = trimmed_raw.len() >= 3
-            && trimmed_raw.bytes().next().is_some_and(|b| {
-                matches!(b, b'-' | b'*' | b'_') && trimmed_raw.bytes().all(|x| x == b)
+            && trimmed_raw.bytes().next().is_some_and(|byte| {
+                matches!(byte, b'-' | b'*' | b'_') && trimmed_raw.bytes().all(|item| item == byte)
             });
         if is_rule || unindented.starts_with("```") || unindented.starts_with("~~~") {
             continue;
@@ -448,14 +448,18 @@ pub fn ask(
     let title = wide(&copy.title);
     let instruction = wide(&copy.instruction);
     let content = wide(&copy.content);
-    let labels: Vec<Vec<u16>> = copy.buttons.iter().map(|b| wide(&b.text)).collect();
+    let labels: Vec<Vec<u16>> = copy
+        .buttons
+        .iter()
+        .map(|button| wide(&button.text))
+        .collect();
     let buttons: Vec<TASKDIALOG_BUTTON> = copy
         .buttons
         .iter()
         .zip(&labels)
-        .map(|(b, l)| TASKDIALOG_BUTTON {
-            nButtonID: b.id,
-            pszButtonText: wptr(l),
+        .map(|(button, label)| TASKDIALOG_BUTTON {
+            nButtonID: button.id,
+            pszButtonText: wptr(label),
         })
         .collect();
     let base = TDF_USE_COMMAND_LINKS
@@ -601,6 +605,9 @@ mod tests {
         ));
         assert!(is_allowed_release_url(
             "https://github.com/RealWhyKnot/Handoff/releases/tag/v2026.8.19.0"
+        ));
+        assert!(is_allowed_release_url(
+            "https://github.com/RealWhyKnot/Handoff/releases/tag/v2026.12.2.0-ABCD"
         ));
         assert!(!is_allowed_release_url(
             "https://github.com/RealWhyKnot/Handoff/releases/download/v2026.8.19.0/handoff.exe"

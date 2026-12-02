@@ -42,15 +42,15 @@ const MAX_SUMMARY_TOTAL: usize = 200;
 const MAX_INLINE_VALUE: usize = 48;
 const MAX_ERROR: usize = 600;
 
-fn truncate_bytes(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
+fn truncate_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
     }
     let mut end = max;
-    while !s.is_char_boundary(end) {
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    &s[..end]
+    &text[..end]
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -129,16 +129,16 @@ fn goes_in_block(text: &str) -> bool {
 }
 
 fn summary_value(value: &Value) -> String {
-    let s = match value {
-        Value::String(s) => layout::clean_inline(s),
+    let text = match value {
+        Value::String(raw) => layout::clean_inline(raw),
         other => util::go_json_escape_html(
             &serde_json::to_string(&normalize_numbers(other.clone())).unwrap_or_default(),
         ),
     };
-    if s.contains([' ', '\t']) {
-        return util::go_quote(&s);
+    if text.contains([' ', '\t']) {
+        return util::go_quote(&text);
     }
-    s
+    text
 }
 
 const NAME_KEYS: [&str; 8] = [
@@ -160,8 +160,8 @@ fn cut_at(text: &str, max: usize) -> String {
     text
 }
 
-fn items(n: usize) -> String {
-    console::plural(n, "item", "items")
+fn items(count: usize) -> String {
+    console::plural(count, "item", "items")
 }
 
 pub fn summarize_result(out: &Outcome) -> String {
@@ -182,8 +182,8 @@ pub fn summarize_result(out: &Outcome) -> String {
                     console::human_bytes(u64::try_from(printed).unwrap_or(u64::MAX))
                 );
             }
-            if let Some(n) = res.get("count").and_then(Value::as_u64) {
-                return items(usize::try_from(n).unwrap_or(usize::MAX));
+            if let Some(count) = res.get("count").and_then(Value::as_u64) {
+                return items(usize::try_from(count).unwrap_or(usize::MAX));
             }
             if let Some(size) = res.get("size").and_then(Value::as_u64) {
                 return console::human_bytes(size);
@@ -210,8 +210,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn args(v: Value) -> Map<String, Value> {
-        serde_json::from_value(v).unwrap()
+    fn args(value: Value) -> Map<String, Value> {
+        serde_json::from_value(value).unwrap()
     }
 
     fn ok(result: Value) -> Outcome {
@@ -222,8 +222,8 @@ mod tests {
         }
     }
 
-    fn inline(v: Value) -> Vec<String> {
-        describe_args(&args(v)).inline
+    fn inline(value: Value) -> Vec<String> {
+        describe_args(&args(value)).inline
     }
 
     #[test]
@@ -303,12 +303,17 @@ mod tests {
 
     #[test]
     fn the_header_total_is_capped() {
-        let v = "v".repeat(45);
+        let value = "v".repeat(45);
         let parts = inline(json!({
-            "path": v, "target": v, "url": v, "host": v, "name": v, "query": v,
+            "path": value,
+            "target": value,
+            "url": value,
+            "host": value,
+            "name": value,
+            "query": value,
         }));
         assert_eq!(parts.last().map(String::as_str), Some("..."));
-        let total: usize = parts.iter().map(|p| p.len() + 1).sum();
+        let total: usize = parts.iter().map(|part| part.len() + 1).sum();
         assert!(total <= MAX_SUMMARY_TOTAL + 4);
     }
 

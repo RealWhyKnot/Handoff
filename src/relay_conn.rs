@@ -35,14 +35,14 @@ impl Writer {
         let msg = match &mut self.zip {
             Some(zip) => Message::binary(
                 zip.pack(text.as_bytes())
-                    .map_err(|e| format!("compress a relay frame: {e}"))?,
+                    .map_err(|err| format!("compress a relay frame: {err}"))?,
             ),
             None => Message::text(text),
         };
         self.sink
             .send(msg)
             .await
-            .map_err(|e| format!("send a relay frame: {e}"))
+            .map_err(|err| format!("send a relay frame: {err}"))
     }
 }
 
@@ -56,27 +56,29 @@ pub(super) struct Conn {
 
 impl Conn {
     pub(super) fn stop_keepalive(&self) {
-        if let Some(h) = self
+        if let Some(handle) = self
             .keepalive
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            h.abort();
+            handle.abort();
         }
     }
 }
 
 pub fn http_to_ws(base: &str) -> Result<String, String> {
-    let mut u = url::Url::parse(base).map_err(|e| format!("parse the relay address: {e}"))?;
-    let scheme = match u.scheme() {
+    let mut parsed =
+        url::Url::parse(base).map_err(|err| format!("parse the relay address: {err}"))?;
+    let scheme = match parsed.scheme() {
         "http" => "ws",
         "https" => "wss",
         other => return Err(format!("unsupported scheme {other:?} in {base:?}")),
     };
-    u.set_scheme(scheme)
+    parsed
+        .set_scheme(scheme)
         .map_err(|()| format!("unsupported scheme in {base:?}"))?;
-    Ok(u.to_string())
+    Ok(parsed.to_string())
 }
 
 pub(super) async fn dial_conn(
@@ -90,8 +92,8 @@ pub(super) async fn dial_conn(
     let mut request = ws_url
         .as_str()
         .into_client_request()
-        .map_err(|e| format!("ws dial: {e}"))?;
-    let token = HeaderValue::from_str(write_token).map_err(|e| format!("ws dial: {e}"))?;
+        .map_err(|err| format!("ws dial: {err}"))?;
+    let token = HeaderValue::from_str(write_token).map_err(|err| format!("ws dial: {err}"))?;
     request.headers_mut().insert("X-Write-Token", token);
     request
         .headers_mut()
@@ -104,17 +106,17 @@ pub(super) async fn dial_conn(
     let connect = tokio_tungstenite::connect_async_with_config(request, Some(config), false);
     let (stream, response) = tokio::select! {
         () = cancel.cancelled() => return Err("ws dial: stopped".to_string()),
-        res = connect => res.map_err(|e| format!("ws dial: {e}"))?,
+        res = connect => res.map_err(|err| format!("ws dial: {err}"))?,
     };
     let zipped = zwire::offers_zstd(
         response
             .headers()
             .get(zwire::HEADER)
-            .and_then(|v| v.to_str().ok()),
+            .and_then(|value| value.to_str().ok()),
     );
     let (zip, unzip) = if zipped {
-        let zip = Packer::new(zwire::LEVEL).map_err(|e| format!("ws dial: {e}"))?;
-        let unzip = Unpacker::new(READ_LIMIT).map_err(|e| format!("ws dial: {e}"))?;
+        let zip = Packer::new(zwire::LEVEL).map_err(|err| format!("ws dial: {err}"))?;
+        let unzip = Unpacker::new(READ_LIMIT).map_err(|err| format!("ws dial: {err}"))?;
         (Some(zip), Some(unzip))
     } else {
         (None, None)
@@ -159,9 +161,9 @@ async fn read_loop(
                 };
                 let text = unzip
                     .unpack(&bytes)
-                    .map_err(|e| format!("decompress a relay frame: {e}"))
-                    .and_then(|b| {
-                        String::from_utf8(b).map_err(|e| format!("decode a relay frame: {e}"))
+                    .map_err(|err| format!("decompress a relay frame: {err}"))
+                    .and_then(|raw| {
+                        String::from_utf8(raw).map_err(|err| format!("decode a relay frame: {err}"))
                     });
                 match text {
                     Ok(text) => {
@@ -169,23 +171,23 @@ async fn read_loop(
                             return;
                         }
                     }
-                    Err(e) => {
-                        let _ = tx.send(Incoming::Failed(format!("bad compressed frame: {e}")));
+                    Err(err) => {
+                        let _ = tx.send(Incoming::Failed(format!("bad compressed frame: {err}")));
                         return;
                     }
                 }
             }
             Ok(Message::Pong(_)) => {
-                pongs.send_modify(|n| *n += 1);
+                pongs.send_modify(|count| *count += 1);
             }
             Ok(Message::Close(frame)) => {
-                let info = frame.map(|f| (u16::from(f.code), f.reason.to_string()));
+                let info = frame.map(|closed| (u16::from(closed.code), closed.reason.to_string()));
                 let _ = tx.send(Incoming::Closed(info));
                 return;
             }
             Ok(_) => {}
-            Err(e) => {
-                let _ = tx.send(Incoming::Failed(e.to_string()));
+            Err(err) => {
+                let _ = tx.send(Incoming::Failed(err.to_string()));
                 return;
             }
         }
@@ -206,7 +208,7 @@ async fn keepalive(conn: Arc<Conn>, mut pongs: watch::Receiver<u64>, timing: Kee
                 .await
                 .map_err(|_send_failed| false)?;
             pongs
-                .wait_for(|n| *n > before)
+                .wait_for(|count| *count > before)
                 .await
                 .map(|_| ())
                 .map_err(|_closed| false)

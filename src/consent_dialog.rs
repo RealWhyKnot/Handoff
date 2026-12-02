@@ -1,4 +1,5 @@
 use super::dialog_layout::Fonts;
+use super::dialog_layout::Layout;
 use super::dialog_layout::STYLE;
 use super::dialog_layout::layout;
 use super::dialog_layout::rect;
@@ -68,11 +69,11 @@ impl Default for Options {
     }
 }
 
-fn pump(hwnd: HWND, st: *const State) {
+fn pump(hwnd: HWND, state: *const State) {
     let mut msg = MSG::default();
     loop {
-        // SAFETY: st is still allocated, and the window procedure only runs on this thread.
-        if unsafe { (*st).done } {
+        // SAFETY: state is still allocated, and the window procedure only runs on this thread.
+        if unsafe { (*state).done } {
             break;
         }
         // SAFETY: msg is a live MSG the call fills in.
@@ -90,13 +91,7 @@ fn pump(hwnd: HWND, st: *const State) {
     }
 }
 
-pub fn show(req: &Request, opts: &Options) -> Result<Answer, ConsentError> {
-    if opts.withdrawn.is_cancelled() {
-        return Err(ConsentError::Cancelled);
-    }
-    let f = Fonts::new(opts.dpi);
-    let area = opts.area.unwrap_or_else(work_area);
-    let lay = layout(&f, req, area, opts.timeout);
+fn initial_state(layout_result: Layout, fonts: &Fonts, options: &Options) -> *mut State {
     // SAFETY: CreateSolidBrush takes a colour only; State's Drop deletes the brushes.
     let (white, band, line) = unsafe {
         (
@@ -105,29 +100,40 @@ pub fn show(req: &Request, opts: &Options) -> Result<Answer, ConsentError> {
             CreateSolidBrush(LINE),
         )
     };
-    // SAFETY: LoadCursorW with no module loads a shared system cursor.
-    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
-    let st = Box::into_raw(Box::new(State {
-        children: lay.children,
+    Box::into_raw(Box::new(State {
+        children: layout_result.children,
         statics: Vec::new(),
-        band_top: lay.band_top,
-        footer_top: lay.footer_top,
-        width: lay.width,
-        height: lay.height,
-        icon_at: (f.px(14), f.px(14), f.px(32)),
-        timeout: opts.timeout,
+        band_top: layout_result.band_top,
+        footer_top: layout_result.footer_top,
+        width: layout_result.width,
+        height: layout_result.height,
+        icon_at: (fonts.px(14), fonts.px(14), fonts.px(32)),
+        timeout: options.timeout,
         started: Instant::now(),
-        shown_secs: opts.timeout.as_secs(),
+        shown_secs: options.timeout.as_secs(),
         footer: None,
         result: None,
         timed_out: false,
-        withdrawn: opts.withdrawn.clone(),
+        withdrawn: options.withdrawn.clone(),
         was_withdrawn: false,
         done: false,
         white,
         band,
         line,
-    }));
+    }))
+}
+
+pub fn show(req: &Request, opts: &Options) -> Result<Answer, ConsentError> {
+    if opts.withdrawn.is_cancelled() {
+        return Err(ConsentError::Cancelled);
+    }
+    let fonts = Fonts::new(opts.dpi);
+    let area = opts.area.unwrap_or_else(work_area);
+    let layout_result = layout(&fonts, req, area, opts.timeout);
+    let (layout_width, layout_height) = (layout_result.width, layout_result.height);
+    let state = initial_state(layout_result, &fonts, opts);
+    // SAFETY: LoadCursorW with no module loads a shared system cursor.
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
 
     let class = w!("HandoffConsentPrompt");
     let wc = WNDCLASSEXW {
@@ -144,33 +150,36 @@ pub fn show(req: &Request, opts: &Options) -> Result<Answer, ConsentError> {
     } else {
         WS_EX_DLGMODALFRAME
     };
-    let mut r = rect(0, 0, lay.width, lay.height);
-    // SAFETY: r is a live RECT the call adjusts in place.
-    let _ = unsafe { AdjustWindowRectEx(&raw mut r, STYLE, false, ex) };
-    let (ow, oh) = (r.right - r.left, r.bottom - r.top);
-    let x = area.left + (area.width - ow).max(0) / 2;
-    let y = area.top + (area.height - oh).max(0) / 2;
+    let mut window_rect = rect(0, 0, layout_width, layout_height);
+    // SAFETY: window_rect is a live RECT the call adjusts in place.
+    let _ = unsafe { AdjustWindowRectEx(&raw mut window_rect, STYLE, false, ex) };
+    let (ow, oh) = (
+        window_rect.right - window_rect.left,
+        window_rect.bottom - window_rect.top,
+    );
+    let left = area.left + (area.width - ow).max(0) / 2;
+    let top = area.top + (area.height - oh).max(0) / 2;
     let title = HSTRING::from(PROMPT_TITLE);
-    // SAFETY: class and title outlive the call, and st stays allocated until the loop below ends.
+    // SAFETY: class and title outlive the call; state stays allocated until the loop ends.
     let created = unsafe {
         CreateWindowExW(
             ex,
             class,
             &title,
             STYLE | WS_VISIBLE,
-            x,
-            y,
+            left,
+            top,
             ow,
             oh,
             None,
             None,
             None,
-            Some(st.cast_const().cast()),
+            Some(state.cast_const().cast()),
         )
     };
     let Ok(hwnd) = created else {
-        // SAFETY: st came from Box::into_raw above and no window holds it.
-        drop(unsafe { Box::from_raw(st) });
+        // SAFETY: state came from Box::into_raw above and no window holds it.
+        drop(unsafe { Box::from_raw(state) });
         return message_box(req, opts);
     };
     if opts.steal_focus {
@@ -179,24 +188,24 @@ pub fn show(req: &Request, opts: &Options) -> Result<Answer, ConsentError> {
             let _ = SetForegroundWindow(hwnd);
         }
     }
-    pump(hwnd, st);
-    // SAFETY: st is still allocated, and the window procedure only runs on this thread.
-    if !unsafe { (*st).done } {
-        // SAFETY: st is still allocated and hwnd is still open, since done was false.
+    pump(hwnd, state);
+    // SAFETY: state is still allocated, and the window procedure only runs on this thread.
+    if !unsafe { (*state).done } {
+        // SAFETY: state is still allocated and hwnd is still open, since done was false.
         unsafe {
-            (*st).done = true;
+            (*state).done = true;
             let _ = DestroyWindow(hwnd);
         }
     }
-    // SAFETY: st came from Box::into_raw above and the window that used it is destroyed.
-    let st = unsafe { Box::from_raw(st) };
-    if st.was_withdrawn {
+    // SAFETY: state came from Box::into_raw above and the window that used it is destroyed.
+    let state = unsafe { Box::from_raw(state) };
+    if state.was_withdrawn {
         return Err(ConsentError::Cancelled);
     }
-    if st.timed_out {
+    if state.timed_out {
         return Err(ConsentError::TimedOut);
     }
-    Ok(match st.result {
+    Ok(match state.result {
         Some(ID_GRANT) => Answer::ForGrant,
         Some(ID_ONCE) => Answer::Once,
         _ => Answer::No,

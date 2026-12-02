@@ -38,13 +38,13 @@ pub async fn mint(base_url: &str) -> Result<MintResponse, String> {
         .post(&url)
         .send()
         .await
-        .map_err(|e| format!("Post {url:?}: {e}"))?;
+        .map_err(|err| format!("Post {url:?}: {err}"))?;
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if status.as_u16() != 200 {
         return Err(format!("mint: {} {}", status.as_u16(), body.trim()));
     }
-    serde_json::from_str(&body).map_err(|e| format!("mint: decode: {e}"))
+    serde_json::from_str(&body).map_err(|err| format!("mint: decode: {err}"))
 }
 
 #[cfg(test)]
@@ -89,9 +89,9 @@ mod tests {
     struct TokenCapture(Arc<Mutex<String>>);
 
     impl Callback for TokenCapture {
-        fn on_request(self, req: &Request, resp: Response) -> Result<Response, ErrorResponse> {
-            if let Some(v) = req.headers().get("X-Write-Token") {
-                *self.0.lock().unwrap() = v.to_str().unwrap().to_string();
+        fn on_request(self, request: &Request, resp: Response) -> Result<Response, ErrorResponse> {
+            if let Some(value) = request.headers().get("X-Write-Token") {
+                *self.0.lock().unwrap() = value.to_str().unwrap().to_string();
             }
             Ok(resp)
         }
@@ -111,8 +111,8 @@ mod tests {
 
     async fn next_text(ws: &mut WsStream2) -> Value {
         loop {
-            if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
-                return serde_json::from_str(&t).unwrap();
+            if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+                return serde_json::from_str(&text).unwrap();
             }
         }
     }
@@ -121,8 +121,8 @@ mod tests {
         CancellationToken::new()
     }
 
-    async fn within<F: std::future::Future>(f: F) -> F::Output {
-        tokio::time::timeout(Duration::from_secs(5), f)
+    async fn within<F: std::future::Future>(future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(5), future)
             .await
             .expect("timed out")
     }
@@ -268,14 +268,14 @@ mod tests {
         assert_eq!(tok, "write-token");
 
         assert_eq!(hello["kind"], "hello");
-        let p = &hello["payload"];
-        assert_eq!(p["hostname"], "host-a");
-        assert_eq!(p["version"], "v2026.5.22.3");
-        assert_eq!(p["os"], "windows");
-        assert_eq!(p["protocol_version"], 2);
-        assert_eq!(p["capabilities"], json!(["fs.read", "sys.uptime"]));
-        assert_eq!(p["command_specs"][0]["kind"], "app.list");
-        assert_eq!(p["command_specs"][0]["params"][0]["max"], 5000);
+        let payload = &hello["payload"];
+        assert_eq!(payload["hostname"], "host-a");
+        assert_eq!(payload["version"], "v2026.5.22.3");
+        assert_eq!(payload["os"], "windows");
+        assert_eq!(payload["protocol_version"], 2);
+        assert_eq!(payload["capabilities"], json!(["fs.read", "sys.uptime"]));
+        assert_eq!(payload["command_specs"][0]["kind"], "app.list");
+        assert_eq!(payload["command_specs"][0]["params"][0]["max"], 5000);
 
         assert_eq!(tunnel["kind"], "tunnel_data");
         assert_eq!(tunnel["payload"]["tunnel_id"], "tn1");
@@ -323,8 +323,8 @@ mod tests {
         let accepting = tokio::spawn(async move {
             let (mut ws, _) = accept(&listener).await;
             loop {
-                if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
-                    return t.to_string();
+                if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+                    return text.to_string();
                 }
             }
         });
@@ -608,9 +608,9 @@ mod tests {
                 None,
             )),
         };
-        for i in 0..PENDING_RESULTS_CAP + 5 {
+        for index in 0..PENDING_RESULTS_CAP + 5 {
             let _ = bridge
-                .send_command_result_or_queue(&format!("c{i}"), &Outcome::default())
+                .send_command_result_or_queue(&format!("c{index}"), &Outcome::default())
                 .await;
         }
         assert_eq!(bridge.pending_results().await, PENDING_RESULTS_CAP);
@@ -632,25 +632,25 @@ mod tests {
             ws.send(Message::text(r#"{"id":"c5","kind":"sys.info"}"#))
                 .await
                 .unwrap();
-            let a = next_text(&mut ws).await;
-            let b = next_text(&mut ws).await;
+            let first = next_text(&mut ws).await;
+            let second = next_text(&mut ws).await;
             while ws.next().await.is_some() {}
-            (a, b)
+            (first, second)
         });
         let cancel = token();
         let bridge = within(Bridge::dial(&url, "t", &cancel)).await.unwrap();
         let cmd = within(bridge.recv(&cancel)).await.unwrap();
         assert_eq!(cmd.id, "c5");
-        let (a, b) = within(async {
+        let (first, second) = within(async {
             bridge.close().await;
             accepting.await.unwrap()
         })
         .await;
-        assert_eq!(a["payload"]["id"], "c3");
-        assert_eq!(a["payload"]["ok"], false);
-        assert_eq!(a["payload"]["error"], UNREADABLE_FRAME);
-        assert_eq!(b["payload"]["id"], "c4");
-        assert_eq!(b["payload"]["error"], UNREADABLE_NO_KIND);
+        assert_eq!(first["payload"]["id"], "c3");
+        assert_eq!(first["payload"]["ok"], false);
+        assert_eq!(first["payload"]["error"], UNREADABLE_FRAME);
+        assert_eq!(second["payload"]["id"], "c4");
+        assert_eq!(second["payload"]["error"], UNREADABLE_NO_KIND);
     }
 
     #[test]

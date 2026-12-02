@@ -51,10 +51,10 @@ impl TunnelClient {
         loop {
             let accepted = tokio::select! {
                 () = session.cancelled() => return,
-                r = listener.accept() => r,
+                result = listener.accept() => result,
             };
             let conn = match accepted {
-                Ok((c, _)) => c,
+                Ok((stream, _)) => stream,
                 Err(err) => {
                     if session.is_cancelled() {
                         return;
@@ -92,19 +92,20 @@ impl TunnelClient {
         loop {
             let next = tokio::select! {
                 () = session.cancelled() => return LoopEnd::Cancelled,
-                n = source.next() => n,
+                item = source.next() => item,
             };
-            let msg = match next.map(|r| r.map(|m| inflate(m, unzip))) {
-                Some(Ok(Ok(m))) => m,
+            let msg = match next.map(|result| result.map(|raw_message| inflate(raw_message, unzip)))
+            {
+                Some(Ok(Ok(inflated))) => inflated,
                 Some(Ok(Err(err))) => return LoopEnd::Failed(err),
                 Some(Err(err)) => return LoopEnd::Failed(err.to_string()),
                 None => return LoopEnd::Failed("EOF".to_string()),
             };
             let text = match msg {
-                Message::Text(t) => t,
+                Message::Text(text) => text,
                 Message::Close(frame) => {
                     return LoopEnd::Failed(close_text(
-                        frame.map(|f| (u16::from(f.code), f.reason.to_string())),
+                        frame.map(|closed| (u16::from(closed.code), closed.reason.to_string())),
                     ));
                 }
                 _ => continue,
@@ -117,7 +118,7 @@ impl TunnelClient {
                     let payload = match base64::engine::general_purpose::STANDARD
                         .decode(&frame.data_base64)
                     {
-                        Ok(p) => p,
+                        Ok(bytes) => bytes,
                         Err(err) => {
                             tracing::info!("tunnel-client decode data error: {err}");
                             continue;
@@ -162,15 +163,15 @@ impl TunnelClient {
         loop {
             let res = tokio::select! {
                 () = cancel.cancelled() => Err(None),
-                r = rd.read(&mut buf) => match r {
+                read_result = rd.read(&mut buf) => match read_result {
                     Ok(0) => Err(None),
-                    Ok(n) => Ok(n),
-                    Err(e) => Err(Some(e)),
+                    Ok(read_length) => Ok(read_length),
+                    Err(err) => Err(Some(err)),
                 },
             };
             match res {
-                Ok(n) => {
-                    let mut chunk = buf[..n].to_vec();
+                Ok(read_length) => {
+                    let mut chunk = buf[..read_length].to_vec();
                     if rewrite {
                         pending.extend_from_slice(&chunk);
                         match rewrite_http_host_header(&pending, &self.http_host) {
@@ -210,28 +211,29 @@ impl TunnelClient {
 
     async fn send_frame(&self, frame: &WireFrame) -> Result<(), String> {
         let data =
-            serde_json::to_string(frame).map_err(|e| format!("encode a tunnel frame: {e}"))?;
+            serde_json::to_string(frame).map_err(|err| format!("encode a tunnel frame: {err}"))?;
         let mut sink = self.sink.lock().await;
         match sink.as_mut() {
-            Some((s, Some(z))) => {
-                let packed = z
+            Some((socket_sink, Some(packer))) => {
+                let compressed = packer
                     .pack(data.as_bytes())
-                    .map_err(|e| format!("compress a tunnel frame: {e}"))?;
-                s.send(Message::binary(packed))
+                    .map_err(|err| format!("compress a tunnel frame: {err}"))?;
+                socket_sink
+                    .send(Message::binary(compressed))
                     .await
-                    .map_err(|e| format!("send a tunnel frame: {e}"))
+                    .map_err(|err| format!("send a tunnel frame: {err}"))
             }
-            Some((s, None)) => s
+            Some((socket_sink, None)) => socket_sink
                 .send(Message::text(data))
                 .await
-                .map_err(|e| format!("send a tunnel frame: {e}")),
+                .map_err(|err| format!("send a tunnel frame: {err}")),
             None => Err("tunnel client closed".to_string()),
         }
     }
 
     async fn write_to_stream(&self, stream_id: &str, payload: &[u8]) {
         let writer = match self.streams().get(stream_id) {
-            Some(e) => Arc::clone(&e.writer),
+            Some(entry) => Arc::clone(&entry.writer),
             None => return,
         };
         let result = writer.lock().await.write_all(payload).await;
@@ -251,9 +253,9 @@ impl TunnelClient {
 
     pub(super) async fn shutdown(&self, reason: &str) {
         self.sink.lock().await.take();
-        let entries: Vec<StreamEntry> = self.streams().drain().map(|(_, e)| e).collect();
-        for e in entries {
-            e.cancel.cancel();
+        let entries: Vec<StreamEntry> = self.streams().drain().map(|(_, entry)| entry).collect();
+        for entry in entries {
+            entry.cancel.cancel();
         }
         let _ = reason;
     }

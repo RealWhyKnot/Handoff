@@ -11,7 +11,10 @@ const CHUNK: usize = 64 << 10;
 
 #[must_use]
 pub fn offers_zstd(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(ZSTD)))
+    value.is_some_and(|raw| {
+        raw.split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case(ZSTD))
+    })
 }
 
 pub struct Packer {
@@ -87,39 +90,44 @@ mod tests {
 
     #[test]
     fn every_message_comes_back_whole_and_later_ones_shrink() {
-        let mut p = Packer::new(15).unwrap();
-        let mut u = Unpacker::new(8 << 20).unwrap();
+        let mut packer = Packer::new(15).unwrap();
+        let mut unpacker = Unpacker::new(8 << 20).unwrap();
         let first =
             br#"{"ts":1,"kind":"command_result","payload":{"id":"c_1","ok":true,"rows":[1,2,3]}}"#;
         let second =
             br#"{"ts":2,"kind":"command_result","payload":{"id":"c_2","ok":true,"rows":[1,2,3]}}"#;
-        let a = p.pack(first).unwrap();
-        let b = p.pack(second).unwrap();
-        assert_eq!(u.unpack(&a).unwrap(), first);
-        assert_eq!(u.unpack(&b).unwrap(), second);
-        assert!(b.len() < a.len() / 2, "{} vs {}", b.len(), a.len());
+        let packed_first = packer.pack(first).unwrap();
+        let packed_second = packer.pack(second).unwrap();
+        assert_eq!(unpacker.unpack(&packed_first).unwrap(), first);
+        assert_eq!(unpacker.unpack(&packed_second).unwrap(), second);
+        assert!(
+            packed_second.len() < packed_first.len() / 2,
+            "{} vs {}",
+            packed_second.len(),
+            packed_first.len()
+        );
     }
 
     #[test]
     fn large_messages_round_trip() {
         let big: Vec<u8> = (0..3_000_000u32)
-            .flat_map(|i| (i % 251).to_le_bytes())
+            .flat_map(|index| (index % 251).to_le_bytes())
             .collect();
-        let mut p = Packer::new(3).unwrap();
-        let mut u = Unpacker::new(64 << 20).unwrap();
+        let mut packer = Packer::new(3).unwrap();
+        let mut unpacker = Unpacker::new(64 << 20).unwrap();
         for _ in 0..2 {
-            let z = p.pack(&big).unwrap();
-            assert_eq!(u.unpack(&z).unwrap(), big);
+            let compressed = packer.pack(&big).unwrap();
+            assert_eq!(unpacker.unpack(&compressed).unwrap(), big);
         }
-        assert_eq!(u.unpack(&p.pack(b"").unwrap()).unwrap(), b"");
+        assert_eq!(unpacker.unpack(&packer.pack(b"").unwrap()).unwrap(), b"");
     }
 
     #[test]
     fn oversized_output_is_refused() {
-        let mut p = Packer::new(3).unwrap();
-        let mut u = Unpacker::new(1000).unwrap();
-        let z = p.pack(&vec![b'a'; 100_000]).unwrap();
-        assert!(u.unpack(&z).is_err());
+        let mut packer = Packer::new(3).unwrap();
+        let mut unpacker = Unpacker::new(1000).unwrap();
+        let compressed = packer.pack(&vec![b'a'; 100_000]).unwrap();
+        assert!(unpacker.unpack(&compressed).is_err());
     }
 
     #[test]

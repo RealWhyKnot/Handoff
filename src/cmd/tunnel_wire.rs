@@ -55,12 +55,12 @@ pub(super) struct WireFrame {
     pub(super) host_port: i64,
 }
 
-fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Default + Deserialize<'de>,
 {
-    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {

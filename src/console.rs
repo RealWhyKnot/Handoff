@@ -135,8 +135,8 @@ pub fn paint(tone: Tone, text: &str) -> String {
 
 #[must_use]
 pub fn clock() -> String {
-    let (h, m, s) = local_hms();
-    format!("{h:02}:{m:02}:{s:02}")
+    let (hour, minute, second) = local_hms();
+    format!("{hour:02}:{minute:02}:{second:02}")
 }
 
 #[cfg(windows)]
@@ -157,10 +157,10 @@ fn local_hms() -> (u16, u16, u16) {
     unsafe extern "system" {
         fn GetLocalTime(time: *mut SystemTime);
     }
-    let mut t = SystemTime::default();
-    // SAFETY: t is a live SystemTime with the layout GetLocalTime writes.
-    unsafe { GetLocalTime(&raw mut t) };
-    (t.hour, t.minute, t.second)
+    let mut system_time = SystemTime::default();
+    // SAFETY: system_time is a live SystemTime with the layout GetLocalTime writes.
+    unsafe { GetLocalTime(&raw mut system_time) };
+    (system_time.hour, system_time.minute, system_time.second)
 }
 
 #[cfg(not(windows))]
@@ -184,8 +184,8 @@ pub fn eline(text: &str) {
 }
 
 #[must_use]
-pub fn human_duration(d: Duration) -> String {
-    let ms = d.as_millis();
+pub fn human_duration(duration: Duration) -> String {
+    let ms = duration.as_millis();
     if ms < 100 {
         return "under 0.1 s".to_string();
     }
@@ -198,18 +198,18 @@ pub fn human_duration(d: Duration) -> String {
         return format!("{secs} s");
     }
     if secs < 3600 {
-        let (m, s) = (secs / 60, secs % 60);
-        return if s == 0 {
-            format!("{m} min")
+        let (minutes, remaining_seconds) = (secs / 60, secs % 60);
+        return if remaining_seconds == 0 {
+            format!("{minutes} min")
         } else {
-            format!("{m} min {s} s")
+            format!("{minutes} min {remaining_seconds} s")
         };
     }
-    let (h, m) = (secs / 3600, (secs % 3600) / 60);
-    if m == 0 {
-        format!("{h} h")
+    let (hours, minutes) = (secs / 3600, (secs % 3600) / 60);
+    if minutes == 0 {
+        format!("{hours} h")
     } else {
-        format!("{h} h {m} min")
+        format!("{hours} h {minutes} min")
     }
 }
 
@@ -219,16 +219,16 @@ pub fn human_ms(ms: i64) -> String {
 }
 
 #[must_use]
-pub fn human_bytes(n: u64) -> String {
+pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if n < 1024 {
-        return if n == 1 {
+    if bytes < 1024 {
+        return if bytes == 1 {
             "1 byte".to_string()
         } else {
-            format!("{n} bytes")
+            format!("{bytes} bytes")
         };
     }
-    let mut value = n.to_f64().unwrap_or(f64::MAX) / 1024.0;
+    let mut value = bytes.to_f64().unwrap_or(f64::MAX) / 1024.0;
     let mut unit = 0;
     while value >= 1024.0 && unit < UNITS.len() - 1 {
         value /= 1024.0;
@@ -242,11 +242,11 @@ pub fn human_bytes(n: u64) -> String {
 }
 
 #[must_use]
-pub fn plural(n: usize, one: &str, many: &str) -> String {
-    if n == 1 {
+pub fn plural(count: usize, one: &str, many: &str) -> String {
+    if count == 1 {
         format!("1 {one}")
     } else {
-        format!("{n} {many}")
+        format!("{count} {many}")
     }
 }
 
@@ -272,15 +272,15 @@ pub fn plain_error(text: &str) -> String {
 
 fn replace_go_durations(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for (i, word) in text.split(' ').enumerate() {
-        if i > 0 {
+    for (index, word) in text.split(' ').enumerate() {
+        if index > 0 {
             out.push(' ');
         }
         let core = word.trim_end_matches([',', '.', ';', ':', ')']);
         let tail = &word[core.len()..];
         match go_duration_word(core) {
-            Some(d) => {
-                out.push_str(&human_duration(d));
+            Some(duration) => {
+                out.push_str(&human_duration(duration));
                 out.push_str(tail);
             }
             None => out.push_str(word),
@@ -306,17 +306,17 @@ fn go_duration_word(word: &str) -> Option<Duration> {
 pub fn first_sentence(text: &str) -> &str {
     let text = text.trim();
     match text.find(". ") {
-        Some(i) => &text[..=i],
+        Some(index) => &text[..=index],
         None => text,
     }
 }
 
 #[must_use]
-pub fn display_width(s: &str) -> usize {
+pub fn display_width(text: &str) -> usize {
     let mut width = 0;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\x1b' {
             for next in chars.by_ref() {
                 if next.is_ascii_alphabetic() {
                     break;
@@ -324,15 +324,15 @@ pub fn display_width(s: &str) -> usize {
             }
             continue;
         }
-        width += char_width(c);
+        width += char_width(character);
     }
     width
 }
 
 #[must_use]
-pub fn char_width(c: char) -> usize {
-    let cp = u32::from(c);
-    if c.is_control() || zero_width(cp) {
+pub fn char_width(character: char) -> usize {
+    let cp = u32::from(character);
+    if character.is_control() || zero_width(cp) {
         return 0;
     }
     if wide(cp) { 2 } else { 1 }
@@ -424,7 +424,7 @@ fn terminal_columns() -> Option<usize> {
         let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
         GetConsoleScreenBufferInfo(handle, &raw mut info).ok()?;
         let cols = i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1;
-        usize::try_from(cols).ok().filter(|c| *c > 0)
+        usize::try_from(cols).ok().filter(|count| *count > 0)
     }
 }
 
@@ -440,8 +440,8 @@ fn terminal_columns() -> Option<usize> {
 pub fn stamp_lines(lines: &[String]) -> String {
     let indent = " ".repeat(STAMP_WIDTH);
     let mut out = String::new();
-    for (i, text) in lines.iter().enumerate() {
-        if i == 0 {
+    for (index, text) in lines.iter().enumerate() {
+        if index == 0 {
             out.push_str(&stamp(text));
         } else {
             out.push('\n');
@@ -457,46 +457,49 @@ pub fn lines(lines: &[String]) {
 }
 
 #[must_use]
-pub fn pad(s: &str, width: usize) -> String {
-    let w = display_width(s);
-    if w >= width {
-        return s.to_string();
+pub fn pad(text: &str, width: usize) -> String {
+    let current_width = display_width(text);
+    if current_width >= width {
+        return text.to_string();
     }
-    format!("{s}{}", " ".repeat(width - w))
+    format!("{text}{}", " ".repeat(width - current_width))
 }
 
 #[must_use]
 pub fn table(headers: &[String], rows: &[Vec<String>], max_cell: usize) -> String {
-    let cut = |s: &str| -> String {
-        let s = s.replace(['\r', '\n', '\t'], " ");
-        if s.chars().count() <= max_cell {
-            return s;
+    let cut = |cell: &str| -> String {
+        let cell = cell.replace(['\r', '\n', '\t'], " ");
+        if cell.chars().count() <= max_cell {
+            return cell;
         }
-        let mut t: String = s.chars().take(max_cell.saturating_sub(3)).collect();
-        t.push_str("...");
-        t
+        let mut truncated: String = cell.chars().take(max_cell.saturating_sub(3)).collect();
+        truncated.push_str("...");
+        truncated
     };
-    let headers: Vec<String> = headers.iter().map(|h| cut(h)).collect();
+    let headers: Vec<String> = headers.iter().map(|header| cut(header)).collect();
     let rows: Vec<Vec<String>> = rows
         .iter()
-        .map(|r| r.iter().map(|c| cut(c)).collect())
+        .map(|row| row.iter().map(|cell| cut(cell)).collect())
         .collect();
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    let mut widths: Vec<usize> = headers
+        .iter()
+        .map(|header| header.chars().count())
+        .collect();
     for row in &rows {
-        for (i, cell) in row.iter().enumerate() {
-            if i < widths.len() {
-                widths[i] = widths[i].max(cell.chars().count());
+        for (index, cell) in row.iter().enumerate() {
+            if index < widths.len() {
+                widths[index] = widths[index].max(cell.chars().count());
             }
         }
     }
     let render = |cells: &[String]| -> String {
         let last = cells.len().saturating_sub(1);
         let mut line = String::new();
-        for (i, cell) in cells.iter().enumerate() {
-            if i == last {
+        for (index, cell) in cells.iter().enumerate() {
+            if index == last {
                 line.push_str(cell);
             } else {
-                line.push_str(&pad(cell, widths[i]));
+                line.push_str(&pad(cell, widths[index]));
                 line.push_str("  ");
             }
         }
@@ -504,7 +507,10 @@ pub fn table(headers: &[String], rows: &[Vec<String>], max_cell: usize) -> Strin
     };
     let mut out = Vec::with_capacity(rows.len() + 2);
     out.push(paint(Tone::Bold, &render(&headers)));
-    let rule: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+    let rule: Vec<String> = widths
+        .iter()
+        .map(|column_width| "-".repeat(*column_width))
+        .collect();
     out.push(paint(Tone::Dim, &render(&rule)));
     for row in &rows {
         out.push(render(row));
@@ -525,7 +531,7 @@ mod tests {
 
     #[test]
     fn durations_read_like_a_person_would_say_them() {
-        let ms = |n| human_duration(Duration::from_millis(n));
+        let ms = |millis| human_duration(Duration::from_millis(millis));
         assert_eq!(ms(40), "under 0.1 s");
         assert_eq!(ms(1360), "1.4 s");
         assert_eq!(ms(9_940), "9.9 s");
@@ -574,7 +580,7 @@ mod tests {
     #[test]
     fn tables_line_up_and_cut_long_cells() {
         set_color(false);
-        let t = table(
+        let rendered = table(
             &["Name".into(), "PID".into()],
             &[
                 vec!["explorer.exe".into(), "4120".into()],
@@ -582,7 +588,7 @@ mod tests {
             ],
             20,
         );
-        let lines: Vec<&str> = t.lines().collect();
+        let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(lines[0], "Name                  PID");
         assert_eq!(lines[1], "--------------------  ----");
         assert_eq!(lines[2], "explorer.exe          4120");

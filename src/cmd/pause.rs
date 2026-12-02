@@ -12,8 +12,8 @@ pub fn owns_console() -> bool {
 
     let mut pids = [0u32; 4];
     // SAFETY: pids is a live buffer the call fills with at most its own length.
-    let n = unsafe { GetConsoleProcessList(&mut pids) };
-    n == 1
+    let count = unsafe { GetConsoleProcessList(&mut pids) };
+    count == 1
 }
 
 #[cfg(not(windows))]

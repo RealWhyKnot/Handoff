@@ -22,16 +22,16 @@ impl Command {
             return None;
         };
         let mut cmd = Command::default();
-        if let Some(Value::String(s)) = raw.remove("id") {
-            cmd.id = s;
+        if let Some(Value::String(value)) = raw.remove("id") {
+            cmd.id = value;
         }
-        if let Some(Value::String(s)) = raw.remove("kind") {
-            cmd.kind = s;
+        if let Some(Value::String(value)) = raw.remove("kind") {
+            cmd.kind = value;
         }
-        if let Some(v) = raw.remove("timeout_ms")
-            && let Some(n) = v.as_i64()
+        if let Some(value) = raw.remove("timeout_ms")
+            && let Some(milliseconds) = value.as_i64()
         {
-            cmd.timeout_ms = n;
+            cmd.timeout_ms = milliseconds;
         }
         cmd.extras = raw;
         Some(cmd)
@@ -98,7 +98,7 @@ impl fmt::Display for RecvError {
                 reason
             ),
             RecvError::Eof => f.write_str("EOF"),
-            RecvError::Io(s) => f.write_str(s),
+            RecvError::Io(text) => f.write_str(text),
         }
     }
 }
@@ -154,7 +154,7 @@ pub(super) fn result_payload(id: &str, out: &Outcome) -> Result<Value, String> {
         payload.insert(
             "clamped".into(),
             serde_json::to_value::<&Vec<Clamp>>(&out.clamped)
-                .map_err(|e| format!("encode the clamp list: {e}"))?,
+                .map_err(|err| format!("encode the clamp list: {err}"))?,
         );
     }
     if !out.ignored.is_empty() {
@@ -169,7 +169,7 @@ pub(super) fn frame_text(kind: &str, payload: Value) -> Result<String, String> {
         kind,
         payload,
     };
-    serde_json::to_string(&event).map_err(|e| format!("encode a relay frame: {e}"))
+    serde_json::to_string(&event).map_err(|err| format!("encode a relay frame: {err}"))
 }
 
 pub(super) fn salvage_id(text: &str) -> Option<String> {

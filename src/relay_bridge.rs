@@ -138,7 +138,7 @@ impl Bridge {
             payload.insert(
                 "command_specs".into(),
                 serde_json::to_value(&hello.specs)
-                    .map_err(|e| format!("encode the capability list: {e}"))?,
+                    .map_err(|err| format!("encode the capability list: {err}"))?,
             );
         }
         self.send("hello", Value::Object(payload)).await
@@ -348,7 +348,7 @@ impl Bridge {
             .clone();
         self.send_hello_payload(hello)
             .await
-            .map_err(|e| format!("replay hello: {e}"))?;
+            .map_err(|err| format!("replay hello: {err}"))?;
         let flushed = self.flush_pending().await;
         if flushed > 0 {
             tracing::info!("resent {flushed} queued result(s) after reconnect");
@@ -391,7 +391,7 @@ impl Bridge {
         let text = frame_text(kind, payload)?;
         let conn = self
             .current_conn()
-            .map_err(|e| format!("send a relay frame: {e}"))?;
+            .map_err(|err| format!("send a relay frame: {err}"))?;
         let mut writer = conn.sink.lock().await;
         writer.send_text(text).await
     }

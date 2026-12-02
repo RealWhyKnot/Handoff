@@ -51,7 +51,7 @@ pub fn init() -> io::Result<PathBuf> {
 }
 
 pub fn path() -> Result<PathBuf, String> {
-    let override_dir = DIR_OVERRIDE.lock().map_or_default(|g| g.clone());
+    let override_dir = DIR_OVERRIDE.lock().map_or_default(|guard| guard.clone());
     if !override_dir.is_empty() {
         return Ok(Path::new(&override_dir).join("handoff.log"));
     }
@@ -73,9 +73,9 @@ pub fn path_for_executable(exe: &Path) -> PathBuf {
     let dir = exe.parent().unwrap_or_else(|| Path::new(""));
     let base = exe
         .file_name()
-        .map_or_default(|b| b.to_string_lossy().into_owned());
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     let name = match base.rfind('.') {
-        Some(i) => &base[..i],
+        Some(dot) => &base[..dot],
         None => &base[..],
     };
     let name = if name.is_empty() { "handoff" } else { name };
@@ -87,10 +87,10 @@ fn open_append(path: &Path) -> io::Result<File> {
 }
 
 fn rotate_if_large(path: &Path) {
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(metadata) = fs::metadata(path) else {
         return;
     };
-    if meta.len() >= MAX_BYTES {
+    if metadata.len() >= MAX_BYTES {
         rotate(path);
     }
 }
@@ -117,7 +117,9 @@ pub fn write(args: fmt::Arguments<'_>) {
     if logger.lines % 256 != 0 {
         return;
     }
-    let too_big = file.metadata().is_ok_and(|m| m.len() >= MAX_BYTES);
+    let too_big = file
+        .metadata()
+        .is_ok_and(|metadata| metadata.len() >= MAX_BYTES);
     if too_big {
         logger.file = None;
         rotate(&logger.path);
@@ -155,7 +157,7 @@ pub fn close() {
 }
 
 fn current_exe_string() -> String {
-    std::env::current_exe().map_or_default(|p| p.display().to_string())
+    std::env::current_exe().map_or_default(|exe| exe.display().to_string())
 }
 
 #[cfg(test)]

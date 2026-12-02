@@ -79,7 +79,7 @@ impl Logger {
             PathBuf::from(dir)
         };
         fs::create_dir_all(&dir)
-            .map_err(|e| io::Error::new(e.kind(), format!("mkdir audit dir: {e}")))?;
+            .map_err(|err| io::Error::new(err.kind(), format!("mkdir audit dir: {err}")))?;
         Ok(Logger {
             dir,
             inner: Mutex::new(Inner {
@@ -110,7 +110,7 @@ impl Logger {
                 .create(true)
                 .append(true)
                 .open(path)
-                .map_err(|e| io::Error::new(e.kind(), format!("open audit file: {e}")))?;
+                .map_err(|err| io::Error::new(err.kind(), format!("open audit file: {err}")))?;
             inner.file = Some(file);
             inner.day = day;
         }
@@ -134,8 +134,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn args(v: Value) -> Map<String, Value> {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Map<String, Value> {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     #[test]
@@ -165,7 +165,10 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&entry).unwrap(),
-            r#"{"ts":"2026-01-02T03:04:05.006Z","sid":"n1_abc","op":"","cap":"sys.info","args":null,"consent":"not_required","result":"ok","elapsed_ms":12}"#
+            concat!(
+                r#"{"ts":"2026-01-02T03:04:05.006Z","sid":"n1_abc","op":"","cap":"sys.info","#,
+                r#""args":null,"consent":"not_required","result":"ok","elapsed_ms":12}"#
+            )
         );
     }
 

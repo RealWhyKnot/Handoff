@@ -53,16 +53,16 @@ pub(super) fn inspect(hwnd: HWND) -> Seen {
     for kid in kids {
         let mut class = [0u16; 64];
         // SAFETY: kid came from EnumChildWindows and class is a live buffer.
-        let n = usize::try_from(unsafe { GetClassNameW(kid, &mut class) }).unwrap_or(0);
-        let class = String::from_utf16_lossy(&class[..n]);
-        let mut r = RECT::default();
-        // SAFETY: r is a live RECT the call fills in.
-        let _ = unsafe { GetWindowRect(kid, &raw mut r) };
+        let length = usize::try_from(unsafe { GetClassNameW(kid, &mut class) }).unwrap_or(0);
+        let class = String::from_utf16_lossy(&class[..length]);
+        let mut bounds = RECT::default();
+        // SAFETY: bounds is a live RECT the call fills in.
+        let _ = unsafe { GetWindowRect(kid, &raw mut bounds) };
         let rect = RECT {
-            left: r.left - origin.x,
-            top: r.top - origin.y,
-            right: r.right - origin.x,
-            bottom: r.bottom - origin.y,
+            left: bounds.left - origin.x,
+            top: bounds.top - origin.y,
+            right: bounds.right - origin.x,
+            bottom: bounds.bottom - origin.y,
         };
         // SAFETY: the call only reads the handle.
         let units = usize::try_from(unsafe { GetWindowTextLengthW(kid) }).unwrap_or(0);
@@ -103,55 +103,55 @@ pub(super) fn inspect(hwnd: HWND) -> Seen {
 }
 
 pub(super) fn check_fits(name: &str, seen: &Seen, area: super::dialog::Area, detail: &[String]) {
-    let w = &seen.window;
+    let window = &seen.window;
     assert!(
-        w.left >= area.left
-            && w.top >= area.top
-            && w.right <= area.left + area.width
-            && w.bottom <= area.top + area.height,
+        window.left >= area.left
+            && window.top >= area.top
+            && window.right <= area.left + area.width
+            && window.bottom <= area.top + area.height,
         "{name}: window ({}, {}) to ({}, {}) leaves the {}x{} work area",
-        w.left,
-        w.top,
-        w.right,
-        w.bottom,
+        window.left,
+        window.top,
+        window.right,
+        window.bottom,
         area.width,
         area.height
     );
-    for p in &seen.parts {
-        let r = &p.rect;
+    for part in &seen.parts {
+        let rect = &part.rect;
         assert!(
-            r.left >= 0
-                && r.top >= 0
-                && r.right <= seen.client.right
-                && r.bottom <= seen.client.bottom,
+            rect.left >= 0
+                && rect.top >= 0
+                && rect.right <= seen.client.right
+                && rect.bottom <= seen.client.bottom,
             "{name}: {} {} at ({}, {}) to ({}, {}) is outside the {}x{} client area",
-            p.class,
-            p.id,
-            r.left,
-            r.top,
-            r.right,
-            r.bottom,
+            part.class,
+            part.id,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
             seen.client.right,
             seen.client.bottom
         );
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        if p.class.eq_ignore_ascii_case("Button") {
+        let (part_width, part_height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if part.class.eq_ignore_ascii_case("Button") {
             assert!(
-                p.needed.0 + 8 <= w && p.needed.1 <= h,
-                "{name}: button {} needs {:?} but has {w}x{h}",
-                p.id,
-                p.needed
+                part.needed.0 + 8 <= part_width && part.needed.1 <= part_height,
+                "{name}: button {} needs {:?} but has {part_width}x{part_height}",
+                part.id,
+                part.needed
             );
         }
-        if p.class.eq_ignore_ascii_case("Static") {
+        if part.class.eq_ignore_ascii_case("Static") {
             assert!(
-                p.needed.0 <= w && p.needed.1 <= h,
-                "{name}: text needs {:?} but its box is {w}x{h}",
-                p.needed
+                part.needed.0 <= part_width && part.needed.1 <= part_height,
+                "{name}: text needs {:?} but its box is {part_width}x{part_height}",
+                part.needed
             );
         }
     }
-    let ids: Vec<i32> = seen.parts.iter().map(|p| p.id).collect();
+    let ids: Vec<i32> = seen.parts.iter().map(|part| part.id).collect();
     for id in [super::dialog::ID_ONCE, super::dialog::ID_NO] {
         assert!(ids.contains(&id), "{name}: button {id} is missing");
     }
@@ -159,11 +159,11 @@ pub(super) fn check_fits(name: &str, seen: &Seen, area: super::dialog::Area, det
         let edit = seen
             .parts
             .iter()
-            .find(|p| p.id == super::dialog::ID_DETAIL)
+            .find(|part| part.id == super::dialog::ID_DETAIL)
             .unwrap_or_else(|| panic!("{name}: no text box"));
         let want: Vec<usize> = detail
             .iter()
-            .map(|d| super::dialog::crlf(d).encode_utf16().count())
+            .map(|detail_text| super::dialog::crlf(detail_text).encode_utf16().count())
             .collect();
         assert!(
             want.contains(&edit.text_units),

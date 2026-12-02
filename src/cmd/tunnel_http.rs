@@ -55,7 +55,7 @@ pub fn rewrite_http_host_header(data: &[u8], host: &str) -> Option<Vec<u8>> {
         }
         return Some(data.to_vec());
     }
-    let Some(header_end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+    let Some(header_end) = data.windows(4).position(|window| window == b"\r\n\r\n") else {
         if data.len() < HTTP_HEADER_REWRITE_LIMIT {
             return None;
         }
@@ -93,14 +93,14 @@ pub fn rewrite_http_host_header(data: &[u8], host: &str) -> Option<Vec<u8>> {
 fn split_crlf(data: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut start = 0;
-    let mut i = 0;
-    while i + 1 < data.len() {
-        if data[i] == b'\r' && data[i + 1] == b'\n' {
-            out.push(&data[start..i]);
-            i += 2;
-            start = i;
+    let mut index = 0;
+    while index + 1 < data.len() {
+        if data[index] == b'\r' && data[index + 1] == b'\n' {
+            out.push(&data[start..index]);
+            index += 2;
+            start = index;
         } else {
-            i += 1;
+            index += 1;
         }
     }
     out.push(&data[start..]);
@@ -108,7 +108,9 @@ fn split_crlf(data: &[u8]) -> Vec<&[u8]> {
 }
 
 fn has_http_method_prefix(data: &[u8]) -> bool {
-    HTTP_METHOD_PREFIXES.iter().any(|m| data.starts_with(m))
+    HTTP_METHOD_PREFIXES
+        .iter()
+        .any(|method| data.starts_with(method))
 }
 
 fn may_become_http_method(data: &[u8]) -> bool {
@@ -117,5 +119,5 @@ fn may_become_http_method(data: &[u8]) -> bool {
     }
     HTTP_METHOD_PREFIXES
         .iter()
-        .any(|m| data.len() <= m.len() && m.starts_with(data))
+        .any(|method| data.len() <= method.len() && method.starts_with(data))
 }

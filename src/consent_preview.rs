@@ -24,7 +24,8 @@ Write-Output '== IP configuration'
 Get-NetIPConfiguration | Where-Object { $_.NetAdapter.Status -eq 'Up' } |
     Format-List InterfaceAlias, IPv4Address, IPv4DefaultGateway, DNSServer
 Write-Output '== Gateway'
-$gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).NextHop
+$gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' |
+    Sort-Object RouteMetric | Select-Object -First 1).NextHop
 if ($gw) {
     Test-Connection -ComputerName $gw -Count 4 -ErrorAction SilentlyContinue |
         Select-Object Address, Latency, Status
@@ -114,15 +115,29 @@ fn prompt_for_each_kind_of_request() {
     use super::{Ask, Category};
     let cases = [
         ("after-long.png", script_request(WIFI_SCRIPT, Ask::Default)),
-        ("after-long-30.png", script_request(WIFI_SCRIPT, Ask::Minutes(30))),
-        ("after-short.png", script_request(SHORT_SCRIPT, Ask::Default)),
-        ("after-short-once.png", script_request(SHORT_SCRIPT, Ask::Once)),
+        (
+            "after-long-30.png",
+            script_request(WIFI_SCRIPT, Ask::Minutes(30)),
+        ),
+        (
+            "after-short.png",
+            script_request(SHORT_SCRIPT, Ask::Default),
+        ),
+        (
+            "after-short-once.png",
+            script_request(SHORT_SCRIPT, Ask::Once),
+        ),
         (
             "after-session-no-command.png",
             request(
                 "tunnel.open",
                 Category::Network,
-                "Opens a network tunnel so the helper can reach your router at 192.168.1.1, port 80. It stays open until you end the session or the helper closes it.".into(),
+                concat!(
+                    "Opens a network tunnel so the helper can reach your router at ",
+                    "192.168.1.1, port 80. It stays open until you end the session or ",
+                    "the helper closes it."
+                )
+                .into(),
                 Ask::Default,
                 None,
             ),
@@ -148,8 +163,8 @@ fn oversized_cases() -> Vec<(&'static str, super::Request)> {
     let path = format!("C:\\{}Old project backups", "Folder\\".repeat(700));
     let host = format!("{}.lan", "printer-".repeat(31));
     let long_name = format!("Invoke-{} -Path C:\\Temp", "VeryLongCommandName".repeat(60));
-    let lines: String = (1..=2000).fold(String::new(), |mut out, i| {
-        writeln!(out, "Write-Output {i}").expect("writing to a String cannot fail");
+    let lines: String = (1..=2000).fold(String::new(), |mut out, index| {
+        writeln!(out, "Write-Output {index}").expect("writing to a String cannot fail");
         out
     });
     vec![
@@ -193,7 +208,10 @@ fn oversized_cases() -> Vec<(&'static str, super::Request)> {
                 "tunnel.open",
                 Category::Network,
                 format!(
-                    "Opens a network tunnel so the helper can reach {}. It stays open until you end the session or the helper closes it.",
+                    concat!(
+                        "Opens a network tunnel so the helper can reach {}. ",
+                        "It stays open until you end the session or the helper closes it."
+                    ),
                     crate::capabilities::tunnel::tunnel_target_description(&host, 8080)
                 ),
                 Ask::Default,
@@ -206,7 +224,10 @@ fn oversized_cases() -> Vec<(&'static str, super::Request)> {
                 "svc.control",
                 Category::Services,
                 format!(
-                    "Runs 'restart' against Windows service \"{}\". This can interrupt software or device functionality.",
+                    concat!(
+                        "Runs 'restart' against Windows service \"{}\". ",
+                        "This can interrupt software or device functionality."
+                    ),
                     "Service".repeat(36) + "Name"
                 ),
                 Ask::Default,
@@ -238,7 +259,12 @@ fn oversized_requests_keep_the_prompt_on_screen() {
         let detail: Vec<String> = parts
             .detail
             .iter()
-            .flat_map(|d| [d.clone(), format!("{}\n\n{d}", parts.summary)])
+            .flat_map(|detail_text| {
+                [
+                    detail_text.clone(),
+                    format!("{}\n\n{detail_text}", parts.summary),
+                ]
+            })
             .collect();
         for (layout, area, dpi) in layouts {
             let name = format!("oversized-{case}-{layout}.png");
@@ -264,9 +290,9 @@ fn oversized_requests_keep_the_prompt_on_screen() {
                     super::dialog::close(thread_of(hwnd));
                 },
             )
-            .unwrap_or_else(|e| {
+            .unwrap_or_else(|err| {
                 panic!(
-                    "{name}: {e}; the prompt returned {:?}",
+                    "{name}: {err}; the prompt returned {:?}",
                     answer.lock().unwrap()
                 )
             });
@@ -276,22 +302,25 @@ fn oversized_requests_keep_the_prompt_on_screen() {
                 "{name}"
             );
             let seen = seen.lock().unwrap().take().unwrap();
-            let w = &seen.window;
-            let edit = seen.parts.iter().find(|p| p.id == super::dialog::ID_DETAIL);
+            let window = &seen.window;
+            let edit = seen
+                .parts
+                .iter()
+                .find(|part| part.id == super::dialog::ID_DETAIL);
             crate::errln!(
                 "{name}: {}x{} at ({}, {}) to ({}, {}) in {}x{}; box {}",
                 shot.width,
                 shot.height,
-                w.left - area.left,
-                w.top - area.top,
-                w.right - area.left,
-                w.bottom - area.top,
+                window.left - area.left,
+                window.top - area.top,
+                window.right - area.left,
+                window.bottom - area.top,
                 area.width,
                 area.height,
-                edit.map_or("none".to_string(), |p| format!(
+                edit.map_or("none".to_string(), |part| format!(
                     "{} units, {} px tall",
-                    p.text_units,
-                    p.rect.bottom - p.rect.top
+                    part.text_units,
+                    part.rect.bottom - part.rect.top
                 ))
             );
             check_fits(&name, &seen, area, &detail);
@@ -309,11 +338,11 @@ fn keyboard_reaches_every_control_and_enter_never_approves() {
 
     let req = || script_request(WIFI_SCRIPT, super::Ask::Default);
 
-    let (trail, open, answer) = keyboard_run("keys-tab.png", req(), |t| {
-        let mut seen = vec![focused_id(t)];
+    let (trail, open, answer) = keyboard_run("keys-tab.png", req(), |thread| {
+        let mut seen = vec![focused_id(thread)];
         for _ in 0..4 {
-            press(t, VK_TAB.0);
-            seen.push(focused_id(t));
+            press(thread, VK_TAB.0);
+            seen.push(focused_id(thread));
         }
         seen
     });
@@ -322,14 +351,14 @@ fn keyboard_reaches_every_control_and_enter_never_approves() {
     assert_eq!(trail, vec![ID_NO, ID_DETAIL, ID_GRANT, ID_ONCE, ID_NO]);
     assert_eq!(answer, Some(Ok(super::Answer::No)));
 
-    let (trail, open, answer) = keyboard_run("keys-enter-box.png", req(), |t| {
-        press(t, VK_TAB.0);
-        let at = focused_id(t);
-        let before = first_visible_line(t);
-        press(t, VK_NEXT.0);
-        press(t, VK_DOWN.0);
-        let after = first_visible_line(t);
-        press(t, VK_RETURN.0);
+    let (trail, open, answer) = keyboard_run("keys-enter-box.png", req(), |thread| {
+        press(thread, VK_TAB.0);
+        let at = focused_id(thread);
+        let before = first_visible_line(thread);
+        press(thread, VK_NEXT.0);
+        press(thread, VK_DOWN.0);
+        let after = first_visible_line(thread);
+        press(thread, VK_RETURN.0);
         vec![at, before, after]
     });
     crate::errln!("enter in the box: {trail:?}, still open {open} -> {answer:?}");
@@ -340,30 +369,30 @@ fn keyboard_reaches_every_control_and_enter_never_approves() {
     );
     assert_eq!(answer, Some(Ok(super::Answer::No)));
 
-    let (_, open, answer) = keyboard_run("keys-enter.png", req(), |t| {
-        press(t, VK_RETURN.0);
+    let (_, open, answer) = keyboard_run("keys-enter.png", req(), |thread| {
+        press(thread, VK_RETURN.0);
         vec![]
     });
     crate::errln!("enter at the start: still open {open} -> {answer:?}");
     assert!(!open);
     assert_eq!(answer, Some(Ok(super::Answer::No)));
 
-    let (_, open, answer) = keyboard_run("keys-escape.png", req(), |t| {
-        press(t, VK_TAB.0);
-        press(t, VK_TAB.0);
-        press(t, VK_ESCAPE.0);
+    let (_, open, answer) = keyboard_run("keys-escape.png", req(), |thread| {
+        press(thread, VK_TAB.0);
+        press(thread, VK_TAB.0);
+        press(thread, VK_ESCAPE.0);
         vec![]
     });
     crate::errln!("escape from the grant button: still open {open} -> {answer:?}");
     assert!(!open);
     assert_eq!(answer, Some(Ok(super::Answer::No)));
 
-    let (_, open, answer) = keyboard_run("keys-close.png", req(), |t| {
+    let (_, open, answer) = keyboard_run("keys-close.png", req(), |thread| {
         use windows::Win32::UI::WindowsAndMessaging::{
             GA_ROOT, GetAncestor, PostMessageW, WM_CLOSE,
         };
         // SAFETY: the call only reads the handle.
-        let top = unsafe { GetAncestor(gui_info(t).hwndFocus, GA_ROOT) };
+        let top = unsafe { GetAncestor(gui_info(thread).hwndFocus, GA_ROOT) };
         // SAFETY: WM_CLOSE carries no pointers.
         let _ = unsafe { PostMessageW(Some(top), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         std::thread::sleep(Duration::from_millis(150));
@@ -373,10 +402,10 @@ fn keyboard_reaches_every_control_and_enter_never_approves() {
     assert!(!open);
     assert_eq!(answer, Some(Ok(super::Answer::No)));
 
-    let (_, open, answer) = keyboard_run("keys-enter-grant.png", req(), |t| {
-        press(t, VK_TAB.0);
-        press(t, VK_TAB.0);
-        press(t, VK_RETURN.0);
+    let (_, open, answer) = keyboard_run("keys-enter-grant.png", req(), |thread| {
+        press(thread, VK_TAB.0);
+        press(thread, VK_TAB.0);
+        press(thread, VK_RETURN.0);
         vec![]
     });
     crate::errln!("enter on a focused grant button: still open {open} -> {answer:?}");
@@ -384,11 +413,11 @@ fn keyboard_reaches_every_control_and_enter_never_approves() {
     assert_eq!(answer, Some(Ok(super::Answer::ForGrant)));
 
     let once = script_request(SHORT_SCRIPT, super::Ask::Once);
-    let (trail, _, _) = keyboard_run("keys-once.png", once, |t| {
-        let mut seen = vec![focused_id(t)];
+    let (trail, _, _) = keyboard_run("keys-once.png", once, |thread| {
+        let mut seen = vec![focused_id(thread)];
         for _ in 0..3 {
-            press(t, VK_TAB.0);
-            seen.push(focused_id(t));
+            press(thread, VK_TAB.0);
+            seen.push(focused_id(thread));
         }
         seen
     });

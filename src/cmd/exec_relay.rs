@@ -31,7 +31,7 @@ pub(super) fn client() -> Result<reqwest::Client, String> {
     util::install_crypto_provider();
     reqwest::Client::builder()
         .build()
-        .map_err(|e| format!("build the HTTP client: {e}"))
+        .map_err(|err| format!("build the HTTP client: {err}"))
 }
 
 pub(super) fn remaining(deadline: Instant) -> Duration {
@@ -49,8 +49,8 @@ pub fn build_exec_payload(
     if !args_json.trim().is_empty() {
         match serde_json::from_str::<Value>(args_json) {
             Ok(Value::Object(parsed)) => {
-                for (k, v) in parsed {
-                    payload.insert(k, normalize_numbers(v));
+                for (key, value) in parsed {
+                    payload.insert(key, normalize_numbers(value));
                 }
             }
             Ok(Value::Null) => {}
@@ -71,7 +71,7 @@ pub fn build_exec_payload(
 
     for pair in pairs {
         let (key, value) = match pair.split_once('=') {
-            Some((k, v)) if !k.is_empty() => (k, v),
+            Some((key, value)) if !key.is_empty() => (key, value),
             _ => {
                 return Err(format!(
                     "--arg must be key=value, got {}",
@@ -100,11 +100,11 @@ pub(super) fn stamp_command(payload: &mut Map<String, Value>, timeout: Duration)
 
 #[must_use]
 pub fn view_token_from(input: &str) -> String {
-    let s = input.trim();
-    if let Some(i) = s.rfind("/v/") {
-        return s[i + 3..].trim_matches('/').to_string();
+    let trimmed = input.trim();
+    if let Some(index) = trimmed.rfind("/v/") {
+        return trimmed[index + 3..].trim_matches('/').to_string();
     }
-    s.trim_matches('/').to_string()
+    trimmed.trim_matches('/').to_string()
 }
 
 async fn post_json(
@@ -112,7 +112,8 @@ async fn post_json(
     payload: &Map<String, Value>,
     deadline: Instant,
 ) -> Result<(Vec<u8>, u16), String> {
-    let body = serde_json::to_vec(payload).map_err(|e| format!("encode the request body: {e}"))?;
+    let body =
+        serde_json::to_vec(payload).map_err(|err| format!("encode the request body: {err}"))?;
     let resp = client()?
         .post(url)
         .header("Content-Type", "application/json")
@@ -120,12 +121,12 @@ async fn post_json(
         .timeout(remaining(deadline))
         .send()
         .await
-        .map_err(|e| describe(&e, "Post", url))?;
+        .map_err(|err| describe(&err, "Post", url))?;
     let status = resp.status().as_u16();
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("read the relay response: {e}"))?;
+        .map_err(|err| format!("read the relay response: {err}"))?;
     Ok((bytes.to_vec(), status))
 }
 
@@ -245,12 +246,12 @@ pub(super) async fn await_result(
             .timeout(remaining(deadline))
             .send()
             .await
-            .map_err(|e| describe(&e, "Get", &url))?;
+            .map_err(|err| describe(&err, "Get", &url))?;
         let status = resp.status().as_u16();
         let raw = resp
             .bytes()
             .await
-            .map_err(|e| format!("read the result response: {e}"))?
+            .map_err(|err| format!("read the result response: {err}"))?
             .to_vec();
 
         let got: Reply = match serde_json::from_slice::<Value>(&raw) {

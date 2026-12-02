@@ -46,10 +46,10 @@ pub async fn run_sessions(
 ) -> Result<(), String> {
     listener
         .set_nonblocking(true)
-        .map_err(|e| format!("set the local listener to non-blocking: {e}"))?;
+        .map_err(|err| format!("set the local listener to non-blocking: {err}"))?;
     let listener = Arc::new(
         tokio::net::TcpListener::from_std(listener)
-            .map_err(|e| format!("register the local listener: {e}"))?,
+            .map_err(|err| format!("register the local listener: {err}"))?,
     );
     let mut backoff = ReconnectBackoff::new();
     let mut announced = false;
@@ -68,7 +68,7 @@ pub async fn run_sessions(
         .catch_unwind()
         .await;
         let (done, err) = match step {
-            Ok(v) => v,
+            Ok(outcome) => outcome,
             Err(payload) => {
                 let text = panic_text(payload.as_ref());
                 tracing::info!("tunnel session panic: {text}");
@@ -90,11 +90,11 @@ pub async fn run_sessions(
 }
 
 pub(super) fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        return (*s).to_string();
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
     }
-    if let Some(s) = payload.downcast_ref::<String>() {
-        return s.clone();
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
     }
     "unknown panic".to_string()
 }
@@ -112,7 +112,7 @@ async fn serve_session(
         .max_message_size(Some(READ_LIMIT))
         .max_frame_size(Some(READ_LIMIT));
     let mut request = match ws_url.into_client_request() {
-        Ok(r) => r,
+        Ok(request) => request,
         Err(err) => return (false, Some(err.to_string())),
     };
     request
@@ -122,14 +122,21 @@ async fn serve_session(
     let (stream, zipped) = tokio::select! {
         () = cancel.cancelled() => return (false, Some("context canceled".to_string())),
         res = tokio::time::timeout(SESSION_DIAL_TIMEOUT, connect) => match res {
-            Ok(Ok((s, resp))) => (s, zwire::offers_zstd(resp.headers().get(zwire::HEADER).and_then(|v| v.to_str().ok()))),
+            Ok(Ok((socket_stream, resp))) => (
+                socket_stream,
+                zwire::offers_zstd(
+                    resp.headers()
+                        .get(zwire::HEADER)
+                        .and_then(|value| value.to_str().ok()),
+                ),
+            ),
             Ok(Err(err)) => return (false, Some(err.to_string())),
             Err(_) => return (false, Some("context deadline exceeded".to_string())),
         },
     };
     let (zip, mut unzip) = if zipped {
         match (Packer::new(zwire::LEVEL), Unpacker::new(READ_LIMIT)) {
-            (Ok(p), Ok(u)) => (Some(p), Some(u)),
+            (Ok(packer), Ok(unpacker)) => (Some(packer), Some(unpacker)),
             (Err(err), _) | (_, Err(err)) => return (false, Some(err.to_string())),
         }
     } else {
@@ -138,7 +145,7 @@ async fn serve_session(
     let (sink, mut source) = stream.split();
 
     let ready = match await_tunnel_ready(cancel, &mut source, &mut unzip).await {
-        Ok(r) => r,
+        Ok(ready) => ready,
         Err(err) => return (false, Some(err)),
     };
 
@@ -180,15 +187,15 @@ async fn serve_session(
 
 pub(super) fn inflate(msg: Message, unzip: &mut Option<Unpacker>) -> Result<Message, String> {
     match (msg, unzip.as_mut()) {
-        (Message::Binary(b), Some(u)) => {
-            let raw = u
-                .unpack(&b)
-                .map_err(|e| format!("bad compressed frame: {e}"))?;
+        (Message::Binary(bytes), Some(unpacker)) => {
+            let raw = unpacker
+                .unpack(&bytes)
+                .map_err(|err| format!("bad compressed frame: {err}"))?;
             String::from_utf8(raw)
                 .map(Message::text)
-                .map_err(|e| format!("bad compressed frame: {e}"))
+                .map_err(|err| format!("bad compressed frame: {err}"))
         }
-        (m, _) => Ok(m),
+        (other, _) => Ok(other),
     }
 }
 
@@ -200,14 +207,14 @@ async fn await_tunnel_ready(
     let wait = async {
         loop {
             let msg = match source.next().await {
-                Some(Ok(m)) => inflate(m, unzip)?,
+                Some(Ok(raw_message)) => inflate(raw_message, unzip)?,
                 Some(Err(err)) => return Err(err.to_string()),
                 None => return Err("EOF".to_string()),
             };
             let Message::Text(text) = msg else {
                 if let Message::Close(frame) = msg {
                     return Err(close_text(
-                        frame.map(|f| (u16::from(f.code), f.reason.to_string())),
+                        frame.map(|closed| (u16::from(closed.code), closed.reason.to_string())),
                     ));
                 }
                 continue;
@@ -237,7 +244,7 @@ async fn await_tunnel_ready(
     tokio::select! {
         () = cancel.cancelled() => Err("context canceled".to_string()),
         res = tokio::time::timeout(READY_TIMEOUT, wait) => match res {
-            Ok(r) => r,
+            Ok(ready) => ready,
             Err(_) => Err("context deadline exceeded".to_string()),
         },
     }

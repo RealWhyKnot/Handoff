@@ -13,8 +13,12 @@ pub struct TunnelOptions {
 }
 
 fn parse_port(raw: &str, shown: &str) -> Result<u16, String> {
-    match raw.parse::<i64>().ok().and_then(|p| u16::try_from(p).ok()) {
-        Some(p) if p > 0 => Ok(p),
+    match raw
+        .parse::<i64>()
+        .ok()
+        .and_then(|port| u16::try_from(port).ok())
+    {
+        Some(port) if port > 0 => Ok(port),
         _ => Err(format!(
             "invalid --local-port {}",
             crate::util::go_quote(shown)
@@ -47,49 +51,52 @@ pub fn parse_tunnel_args_with(
     let mut token = String::new();
     let mut positional = 0;
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let value_of = |name: &str, i: &mut usize| -> Result<String, String> {
-            if *i + 1 >= args.len() {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let value_of = |name: &str, cursor: &mut usize| -> Result<String, String> {
+            if *cursor + 1 >= args.len() {
                 return Err(format!("{name} requires a value"));
             }
-            *i += 1;
-            Ok(args[*i].clone())
+            *cursor += 1;
+            Ok(args[*cursor].clone())
         };
-        match a {
+        match arg {
             "--local-port" | "-p" => {
-                let v = value_of("--local-port", &mut i)?;
-                local_port = parse_port(&v, &v)?;
+                let raw_value = value_of("--local-port", &mut index)?;
+                local_port = parse_port(&raw_value, &raw_value)?;
             }
-            "--relay" => relay = value_of("--relay", &mut i)?,
+            "--relay" => relay = value_of("--relay", &mut index)?,
             "--http-host" | "--host-header" => {
-                let v = value_of("--http-host", &mut i)?;
-                http_host = clean_http_host(&v)?;
+                let raw_value = value_of("--http-host", &mut index)?;
+                http_host = clean_http_host(&raw_value)?;
             }
-            _ if a.starts_with("--local-port=") => {
-                local_port = parse_port(&a["--local-port=".len()..], a)?;
+            _ if arg.starts_with("--local-port=") => {
+                local_port = parse_port(&arg["--local-port=".len()..], arg)?;
             }
-            _ if a.starts_with("--relay=") => relay = a["--relay=".len()..].to_string(),
-            _ if a.starts_with("--http-host=") => {
-                http_host = clean_http_host(&a["--http-host=".len()..])?;
+            _ if arg.starts_with("--relay=") => relay = arg["--relay=".len()..].to_string(),
+            _ if arg.starts_with("--http-host=") => {
+                http_host = clean_http_host(&arg["--http-host=".len()..])?;
             }
-            _ if a.starts_with("--host-header=") => {
-                http_host = clean_http_host(&a["--host-header=".len()..])?;
+            _ if arg.starts_with("--host-header=") => {
+                http_host = clean_http_host(&arg["--host-header=".len()..])?;
             }
-            _ if a.starts_with('-') => {
-                return Err(format!("unknown flag {}", crate::util::go_quote(a)));
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown flag {}", crate::util::go_quote(arg)));
             }
             _ => {
                 if positional == 0 {
-                    token = a.to_string();
+                    token = arg.to_string();
                     positional += 1;
                 } else {
-                    return Err(format!("unexpected argument {}", crate::util::go_quote(a)));
+                    return Err(format!(
+                        "unexpected argument {}",
+                        crate::util::go_quote(arg)
+                    ));
                 }
             }
         }
-        i += 1;
+        index += 1;
     }
 
     let token = token.trim().to_string();
@@ -129,28 +136,29 @@ pub fn bind_local_listener(port: u16, explicit: bool) -> std::io::Result<TcpList
 pub fn is_tunnel_url(token: &str) -> bool {
     ["http://", "https://", "ws://", "wss://"]
         .iter()
-        .any(|p| token.starts_with(p))
+        .any(|prefix| token.starts_with(prefix))
 }
 
-fn swap_scheme(mut u: url::Url) -> url::Url {
-    let target = match u.scheme() {
+fn swap_scheme(mut parsed: url::Url) -> url::Url {
+    let target = match parsed.scheme() {
         "http" => Some("ws"),
         "https" => Some("wss"),
         _ => None,
     };
     if let Some(scheme) = target {
-        let _ = u.set_scheme(scheme);
+        let _ = parsed.set_scheme(scheme);
     }
-    u
+    parsed
 }
 
 pub fn tunnel_ws_url(relay_base: &str, token: &str) -> Result<String, String> {
     if is_tunnel_url(token) {
-        let u = url::Url::parse(token).map_err(|e| format!("parse the tunnel address: {e}"))?;
-        return Ok(swap_scheme(u).to_string());
+        let parsed =
+            url::Url::parse(token).map_err(|err| format!("parse the tunnel address: {err}"))?;
+        return Ok(swap_scheme(parsed).to_string());
     }
     let base = relay_base.trim_end_matches('/');
-    let u = url::Url::parse(&format!("{base}/api/tunnel/{token}"))
-        .map_err(|e| format!("build the tunnel address: {e}"))?;
-    Ok(swap_scheme(u).to_string())
+    let parsed = url::Url::parse(&format!("{base}/api/tunnel/{token}"))
+        .map_err(|err| format!("build the tunnel address: {err}"))?;
+    Ok(swap_scheme(parsed).to_string())
 }

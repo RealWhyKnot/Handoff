@@ -86,10 +86,10 @@ fn step_for(picked: &Result<Option<Term>, ConsentError>) -> Step {
 
 fn gate_for(picked: Result<Option<Term>, ConsentError>) -> Gate {
     match picked {
-        Err(e) => (Decision::PromptDeny, Err(e)),
+        Err(err) => (Decision::PromptDeny, Err(err)),
         Ok(None) => (Decision::PromptDeny, Err(ConsentError::Denied)),
         Ok(Some(Term::Once)) => (Decision::PromptAllowOnce, Ok(())),
-        Ok(Some(Term::Minutes(m))) => (Decision::PromptAllowFor(m), Ok(())),
+        Ok(Some(Term::Minutes(minutes))) => (Decision::PromptAllowFor(minutes), Ok(())),
         Ok(Some(Term::Session)) => (Decision::PromptAllow, Ok(())),
     }
 }
@@ -273,30 +273,30 @@ impl Ledger {
         let mut out: Vec<Grant> = st
             .grants
             .values()
-            .filter(|g| match g.expires_at {
+            .filter(|grant| match grant.expires_at {
                 Some(exp) => now < exp,
                 None => true,
             })
             .copied()
             .collect();
         drop(st);
-        out.sort_by_key(|g| g.category.as_str());
+        out.sort_by_key(|grant| grant.category.as_str());
         out
     }
 
     pub fn revoke_all(&self) -> usize {
         let mut st = self.lock();
-        let n = st.grants.len();
+        let count = st.grants.len();
         st.grants.clear();
         st.denied.clear();
-        n
+        count
     }
 }
 
 #[must_use]
 pub fn scope_text(category: Option<Category>) -> String {
     match category {
-        Some(c) => term_for(c, Ask::Default).text(),
+        Some(category) => term_for(category, Ask::Default).text(),
         None => Term::Session.text(),
     }
 }
@@ -305,6 +305,6 @@ fn new_grant(category: Category, term: Term, now: Instant) -> Grant {
     Grant {
         category,
         granted_at: now,
-        expires_at: term.length().map(|d| now + d),
+        expires_at: term.length().map(|len| now + len),
     }
 }

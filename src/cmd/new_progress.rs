@@ -54,20 +54,20 @@ pub(super) fn progress_forwarder(bridge: Bridge, id: String) -> (Progress, JoinH
     (progress, task)
 }
 
-pub(super) fn truncate_at_char(s: &mut String, max: usize) {
-    if s.len() <= max {
+pub(super) fn truncate_at_char(text: &mut String, max: usize) {
+    if text.len() <= max {
         return;
     }
     let mut end = max;
-    while !s.is_char_boundary(end) {
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    s.truncate(end);
+    text.truncate(end);
 }
 
-pub(super) fn split_at_chars(s: &str, max: usize) -> Vec<&str> {
+pub(super) fn split_at_chars(text: &str, max: usize) -> Vec<&str> {
     let mut pieces = Vec::new();
-    let mut rest = s;
+    let mut rest = text;
     while rest.len() > max {
         let mut end = max;
         while !rest.is_char_boundary(end) {

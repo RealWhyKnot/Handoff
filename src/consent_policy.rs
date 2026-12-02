@@ -49,9 +49,10 @@ impl Category {
             Category::Processes => "start and stop programs",
             Category::Services => "start and stop Windows services",
             Category::Devices => "reprogram attached devices such as a Pico board",
-            Category::Network => {
-                "open connections to this PC and to devices on your local network such as your router"
-            }
+            Category::Network => concat!(
+                "open connections to this PC and to devices on your local network ",
+                "such as your router"
+            ),
             Category::Capture => "capture your screen and set your clipboard",
             Category::Exec => "run PowerShell commands",
             Category::Power => "restart or shut down this computer",
@@ -101,13 +102,17 @@ pub enum Ask {
 pub fn take_ask(kind: &str, args: &mut Map<String, Value>) -> Result<Ask, String> {
     let ask = match args.remove(CONSENT_ARG) {
         None | Some(Value::Null) => return Ok(Ask::Default),
-        Some(v) => v.as_u64(),
+        Some(value) => value.as_u64(),
     };
     match ask.map(u32::try_from) {
         Some(Ok(0)) => Ok(Ask::Once),
-        Some(Ok(n)) if n <= MAX_CONSENT_MINUTES => Ok(Ask::Minutes(n)),
+        Some(Ok(minutes)) if minutes <= MAX_CONSENT_MINUTES => Ok(Ask::Minutes(minutes)),
         _ => Err(format!(
-            "{kind}: '{CONSENT_ARG}' must be a whole number from 0 to {MAX_CONSENT_MINUTES} (0 means just this once)"
+            concat!(
+                "{}: '{}' must be a whole number from 0 to ",
+                "{} (0 means just this once)"
+            ),
+            kind, CONSENT_ARG, MAX_CONSENT_MINUTES
         )),
     }
 }
@@ -123,7 +128,7 @@ impl Term {
     #[must_use]
     pub fn length(self) -> Option<Duration> {
         match self {
-            Term::Minutes(m) => Some(Duration::from_secs(u64::from(m) * 60)),
+            Term::Minutes(minutes) => Some(Duration::from_secs(u64::from(minutes) * 60)),
             _ => None,
         }
     }
@@ -132,7 +137,7 @@ impl Term {
     pub fn text(self) -> String {
         match self {
             Term::Once => "just this once".to_string(),
-            Term::Minutes(m) => format!("for the next {}", minutes_text(m, true)),
+            Term::Minutes(minutes) => format!("for the next {}", minutes_text(minutes, true)),
             Term::Session => "until this session ends".to_string(),
         }
     }
@@ -141,20 +146,20 @@ impl Term {
     pub fn button(self) -> Option<String> {
         match self {
             Term::Once => None,
-            Term::Minutes(m) => Some(format!("Allow for {}", minutes_text(m, false))),
+            Term::Minutes(minutes) => Some(format!("Allow for {}", minutes_text(minutes, false))),
             Term::Session => Some("Allow until this session ends".to_string()),
         }
     }
 }
 
-fn minutes_text(m: u32, after_next: bool) -> String {
-    match (m, m % 60) {
+fn minutes_text(minutes: u32, after_next: bool) -> String {
+    match (minutes, minutes % 60) {
         (1, _) if after_next => "minute".to_string(),
         (1, _) => "1 minute".to_string(),
         (60, _) if after_next => "hour".to_string(),
         (60, _) => "1 hour".to_string(),
-        (m, 0) => format!("{} hours", m / 60),
-        (m, _) => format!("{m} minutes"),
+        (minutes, 0) => format!("{} hours", minutes / 60),
+        (minutes, _) => format!("{minutes} minutes"),
     }
 }
 
@@ -165,7 +170,7 @@ pub fn term_for(category: Category, ask: Ask) -> Term {
     }
     match ask {
         Ask::Once => Term::Once,
-        Ask::Minutes(m) => Term::Minutes(m),
+        Ask::Minutes(minutes) => Term::Minutes(minutes),
         Ask::Default => match grant_ttl(category) {
             Some(ttl) if ttl.is_zero() => Term::Once,
             Some(ttl) => Term::Minutes(u32::try_from(ttl.as_secs() / 60).unwrap_or(u32::MAX)),
@@ -199,8 +204,8 @@ pub const GATED_KINDS: [(&str, Category); 18] = [
 pub fn category_for(kind: &str) -> Option<Category> {
     GATED_KINDS
         .iter()
-        .find(|(k, _)| *k == kind)
-        .map(|(_, c)| *c)
+        .find(|(entry_kind, _)| *entry_kind == kind)
+        .map(|(_, category)| *category)
 }
 
 #[must_use]

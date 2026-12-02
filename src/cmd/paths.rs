@@ -13,7 +13,7 @@ pub fn support_log_path(opts: Option<&Options>) -> String {
             .display()
             .to_string();
     }
-    supportlog::path().map_or_default(|p| p.display().to_string())
+    supportlog::path().map_or_default(|path| path.display().to_string())
 }
 
 #[must_use]

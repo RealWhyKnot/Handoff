@@ -26,9 +26,9 @@ impl ReconnectBackoff {
         if self.next.is_zero() {
             self.next = Self::FIRST;
         }
-        let d = self.next;
+        let delay = self.next;
         self.next = (self.next * 2).min(Self::CAP);
-        d
+        delay
     }
 
     pub fn reset(&mut self) {
@@ -42,9 +42,9 @@ impl Default for ReconnectBackoff {
     }
 }
 
-pub async fn sleep_cancel(cancel: &CancellationToken, d: Duration) -> bool {
+pub async fn sleep_cancel(cancel: &CancellationToken, delay: Duration) -> bool {
     tokio::select! {
-        () = tokio::time::sleep(d) => true,
+        () = tokio::time::sleep(delay) => true,
         () = cancel.cancelled() => false,
     }
 }
@@ -64,10 +64,10 @@ pub(super) async fn reconnect_bridge(
         }
 
         let attempt = cancel.child_token();
-        let result = if let Ok(r) =
+        let result = if let Ok(outcome) =
             tokio::time::timeout(RECONNECT_TIMEOUT, bridge.reconnect(&attempt)).await
         {
-            r
+            outcome
         } else {
             attempt.cancel();
             Err("it took too long to answer".to_string())

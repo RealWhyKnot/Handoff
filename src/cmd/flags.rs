@@ -82,7 +82,9 @@ impl Def {
         match self.kind {
             Kind::Str | Kind::List => self.default.is_empty(),
             Kind::Bool => self.default == "false",
-            Kind::Duration => util::parse_go_duration(self.default).is_none_or(|d| d.is_zero()),
+            Kind::Duration => {
+                util::parse_go_duration(self.default).is_none_or(|duration| duration.is_zero())
+            }
         }
     }
 }
@@ -107,7 +109,7 @@ impl fmt::Display for FlagError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FlagError::Help => f.write_str("flag: help requested"),
-            FlagError::Message(m) => f.write_str(m),
+            FlagError::Message(message) => f.write_str(message),
         }
     }
 }
@@ -127,7 +129,7 @@ impl Parsed {
     pub fn string(&self, key: &str) -> String {
         self.values
             .get(key)
-            .and_then(|v| v.last().cloned())
+            .and_then(|values| values.last().cloned())
             .unwrap_or_else(|| self.defaults.get(key).copied().unwrap_or("").to_string())
     }
 
@@ -135,8 +137,8 @@ impl Parsed {
     pub fn boolean(&self, key: &str) -> bool {
         self.values
             .get(key)
-            .and_then(|v| v.last())
-            .is_some_and(|v| parse_go_bool(v).unwrap_or(false))
+            .and_then(|values| values.last())
+            .is_some_and(|value| parse_go_bool(value).unwrap_or(false))
     }
 
     #[must_use]
@@ -157,8 +159,8 @@ impl Parsed {
 }
 
 #[must_use]
-pub fn parse_go_bool(s: &str) -> Option<bool> {
-    match s {
+pub fn parse_go_bool(text: &str) -> Option<bool> {
+    match text {
         "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
         "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
         _ => None,
@@ -188,17 +190,17 @@ impl FlagSet {
     }
 
     fn lookup(&self, name: &str) -> Option<&Def> {
-        self.defs.iter().find(|d| d.name == name)
+        self.defs.iter().find(|definition| definition.name == name)
     }
 
     #[must_use]
     pub fn usage_text(&self) -> String {
         let mut out = format!("Usage of {}:\n", self.name);
         let mut sorted: Vec<&Def> = self.defs.iter().collect();
-        sorted.sort_by_key(|d| d.name);
-        for d in sorted {
-            let mut line = format!("  -{}", d.name);
-            let type_name = match d.kind {
+        sorted.sort_by_key(|definition| definition.name);
+        for definition in sorted {
+            let mut line = format!("  -{}", definition.name);
+            let type_name = match definition.kind {
                 Kind::Bool => "",
                 Kind::Str => "string",
                 Kind::Duration => "duration",
@@ -213,12 +215,12 @@ impl FlagSet {
             } else {
                 line.push_str("\n    \t");
             }
-            line.push_str(&d.usage.replace('\n', "\n    \t"));
-            if !d.is_zero_default() {
-                if d.kind == Kind::Str {
-                    let _ = write!(line, " (default {})", util::go_quote(d.default));
+            line.push_str(&definition.usage.replace('\n', "\n    \t"));
+            if !definition.is_zero_default() {
+                if definition.kind == Kind::Str {
+                    let _ = write!(line, " (default {})", util::go_quote(definition.default));
                 } else {
-                    let _ = write!(line, " (default {})", d.default);
+                    let _ = write!(line, " (default {})", definition.default);
                 }
             }
             line.push('\n');
@@ -235,34 +237,37 @@ impl FlagSet {
 
     #[must_use]
     pub fn reorder_flags_first(&self, args: &[String]) -> Vec<String> {
-        let takes_value = |name: &str| self.lookup(name).is_some_and(|d| d.kind != Kind::Bool);
+        let takes_value = |name: &str| {
+            self.lookup(name)
+                .is_some_and(|definition| definition.kind != Kind::Bool)
+        };
 
         let mut flags: Vec<String> = Vec::new();
         let mut positional: Vec<String> = Vec::new();
-        let mut i = 0;
-        while i < args.len() {
-            let a = &args[i];
-            if a == "--" {
-                positional.extend_from_slice(&args[i + 1..]);
+        let mut index = 0;
+        while index < args.len() {
+            let arg = &args[index];
+            if arg == "--" {
+                positional.extend_from_slice(&args[index + 1..]);
                 break;
             }
-            if !a.starts_with('-') || a == "-" {
-                positional.push(a.clone());
-                i += 1;
+            if !arg.starts_with('-') || arg == "-" {
+                positional.push(arg.clone());
+                index += 1;
                 continue;
             }
 
-            flags.push(a.clone());
-            let name = a.trim_start_matches('-');
+            flags.push(arg.clone());
+            let name = arg.trim_start_matches('-');
             if name.contains('=') {
-                i += 1;
+                index += 1;
                 continue;
             }
-            if takes_value(name) && i + 1 < args.len() {
-                i += 1;
-                flags.push(args[i].clone());
+            if takes_value(name) && index + 1 < args.len() {
+                index += 1;
+                flags.push(args[index].clone());
             }
-            i += 1;
+            index += 1;
         }
         flags.extend(positional);
         flags
@@ -270,17 +275,17 @@ impl FlagSet {
 
     pub fn parse(&self, args: &[String]) -> Result<Parsed, FlagError> {
         let mut parsed = Parsed::default();
-        for d in &self.defs {
-            parsed.defaults.insert(d.key, d.default);
+        for definition in &self.defs {
+            parsed.defaults.insert(definition.key, definition.default);
         }
 
-        let mut i = 0;
-        while i < args.len() {
-            let arg = &args[i];
+        let mut index = 0;
+        while index < args.len() {
+            let arg = &args[index];
             if arg.len() < 2 || !arg.starts_with('-') {
                 break;
             }
-            i += 1;
+            index += 1;
             let mut minuses = 1;
             if arg.as_bytes()[1] == b'-' {
                 minuses = 2;
@@ -293,11 +298,11 @@ impl FlagSet {
                 return Err(self.fail(format!("bad flag syntax: {arg}")));
             }
             let (name, inline) = match body.split_once('=') {
-                Some((n, v)) => (n, Some(v.to_string())),
+                Some((flag_name, flag_value)) => (flag_name, Some(flag_value.to_string())),
                 None => (body, None),
             };
 
-            let Some(def) = self.lookup(name).copied() else {
+            let Some(definition) = self.lookup(name).copied() else {
                 if name == "help" || name == "h" {
                     crate::out!("{}", self.usage_text());
                     return Err(FlagError::Help);
@@ -305,44 +310,46 @@ impl FlagSet {
                 return Err(self.fail(format!("flag provided but not defined: -{name}")));
             };
 
-            let value = if def.kind == Kind::Bool {
+            let value = if definition.kind == Kind::Bool {
                 match inline {
-                    Some(v) => {
-                        if parse_go_bool(&v).is_none() {
+                    Some(raw_value) => {
+                        if parse_go_bool(&raw_value).is_none() {
                             return Err(self.fail(format!(
                                 "invalid boolean value {} for -{name}: parse error",
-                                util::go_quote(&v)
+                                util::go_quote(&raw_value)
                             )));
                         }
-                        v
+                        raw_value
                     }
                     None => "true".to_string(),
                 }
             } else {
-                let v = match inline {
-                    Some(v) => v,
-                    None if i < args.len() => {
-                        i += 1;
-                        args[i - 1].clone()
+                let raw_value = match inline {
+                    Some(raw_value) => raw_value,
+                    None if index < args.len() => {
+                        index += 1;
+                        args[index - 1].clone()
                     }
                     None => {
                         return Err(self.fail(format!("flag needs an argument: -{name}")));
                     }
                 };
-                if def.kind == Kind::Duration && util::parse_go_duration(&v).is_none() {
+                if definition.kind == Kind::Duration
+                    && util::parse_go_duration(&raw_value).is_none()
+                {
                     return Err(self.fail(format!(
                         "invalid value {} for flag -{name}: parse error",
-                        util::go_quote(&v)
+                        util::go_quote(&raw_value)
                     )));
                 }
-                v
+                raw_value
             };
 
-            parsed.values.entry(def.key).or_default().push(value);
+            parsed.values.entry(definition.key).or_default().push(value);
             parsed.seen.insert(name.to_string());
         }
 
-        parsed.args = args[i.min(args.len())..].to_vec();
+        parsed.args = args[index.min(args.len())..].to_vec();
         Ok(parsed)
     }
 }
@@ -401,9 +408,9 @@ impl Options {
         self.keep_awake = cfg.keep_awake.unwrap_or(true);
 
         self.relay = self.relay.trim().trim_end_matches('/').to_string();
-        let valid = url::Url::parse(&self.relay).is_ok_and(|u| {
-            u.host_str().is_some_and(|h| !h.is_empty())
-                && (u.scheme() == "http" || u.scheme() == "https")
+        let valid = url::Url::parse(&self.relay).is_ok_and(|parsed_url| {
+            parsed_url.host_str().is_some_and(|host| !host.is_empty())
+                && (parsed_url.scheme() == "http" || parsed_url.scheme() == "https")
         });
         if !valid {
             return Err(format!(
@@ -430,7 +437,7 @@ fn load_config(explicit: &str, env: Env<'_>) -> FileConfig {
     };
 
     let data = match std::fs::read(&path) {
-        Ok(d) => d,
+        Ok(bytes) => bytes,
         Err(err) => {
             if !explicit.is_empty() && err.kind() != std::io::ErrorKind::NotFound {
                 crate::errln!("warning: could not read config {}: {err}", path.display());
@@ -503,9 +510,9 @@ mod tests {
     fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> String + use<> {
         let map: HashMap<String, String> = pairs
             .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
-        move |k| map.get(k).cloned().unwrap_or_default()
+        move |key| map.get(key).cloned().unwrap_or_default()
     }
 
     fn strs(items: &[&str]) -> Vec<String> {
@@ -753,8 +760,8 @@ mod tests {
         assert!(text.contains("  -timeout duration\n    \thow long to wait (default 1m0s)\n"));
         let names: Vec<&str> = text
             .lines()
-            .filter(|l| l.starts_with("  -"))
-            .map(|l| l.split(['\t', ' ']).nth(2).unwrap_or(""))
+            .filter(|line| line.starts_with("  -"))
+            .map(|line| line.split(['\t', ' ']).nth(2).unwrap_or(""))
             .collect();
         let mut sorted = names.clone();
         sorted.sort_unstable();

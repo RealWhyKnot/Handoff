@@ -45,8 +45,8 @@ pub fn start_keyboard_control(
                 "s" => print_running(&board),
                 "p" => print_grants(),
                 "r" => {
-                    let n = capabilities::ledger().revoke_all();
-                    console::line(&revoke_text(n));
+                    let count = capabilities::ledger().revoke_all();
+                    console::line(&revoke_text(count));
                 }
                 "a" => match &log {
                     Some(log) => console::line(&format!(
@@ -74,13 +74,13 @@ fn copy_link(board: &Board) {
 }
 
 #[must_use]
-pub fn revoke_text(n: usize) -> String {
-    if n == 0 {
+pub fn revoke_text(count: usize) -> String {
+    if count == 0 {
         return "You hadn't allowed anything, so there was nothing to take back.".to_string();
     }
     format!(
         "Took back {}. The helper has to ask again before making changes.",
-        plural(n, "permission", "permissions")
+        plural(count, "permission", "permissions")
     )
 }
 
@@ -131,16 +131,16 @@ fn print_grants() {
         return;
     }
     console::line("You've allowed the helper to:");
-    for g in grants {
-        let remaining = match g.expires_at {
-            Some(at) if g.expires() => {
+    for grant in grants {
+        let remaining = match grant.expires_at {
+            Some(at) if grant.expires() => {
                 Some(at.saturating_duration_since(Instant::now()).as_secs_f64())
             }
             _ => None,
         };
         crate::outln!(
             "          {} ({})",
-            g.category.label(),
+            grant.category.label(),
             expiry_text(remaining)
         );
     }

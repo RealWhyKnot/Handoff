@@ -72,8 +72,8 @@ pub(crate) fn out_dir() -> PathBuf {
     dir
 }
 
-pub(super) fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+pub(super) fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn find_window(thread: u32, title: &str) -> Option<HWND> {
@@ -87,8 +87,8 @@ fn find_window(thread: u32, title: &str) -> Option<HWND> {
         let search = unsafe { &mut *ptr };
         let mut buf = [0u16; 256];
         // SAFETY: hwnd is a live window handed to this callback and buf is a live buffer.
-        let n = usize::try_from(unsafe { GetWindowTextW(hwnd, &mut buf) }).unwrap_or(0);
-        let text = String::from_utf16_lossy(&buf[..n]);
+        let len = usize::try_from(unsafe { GetWindowTextW(hwnd, &mut buf) }).unwrap_or(0);
+        let text = String::from_utf16_lossy(&buf[..len]);
         // SAFETY: hwnd is a live window handed to this callback.
         if unsafe { IsWindowVisible(hwnd) }.as_bool() && text == search.title {
             search.found = Some(hwnd);
@@ -114,23 +114,26 @@ fn grab(hwnd: HWND, flags: u32) -> Option<(u32, u32, Vec<u8>)> {
     let mut rect = RECT::default();
     // SAFETY: rect is a live RECT the call fills in.
     unsafe { GetWindowRect(hwnd, &raw mut rect) }.ok()?;
-    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    if w <= 0 || h <= 0 {
+    let (raw_width, raw_height) = (rect.right - rect.left, rect.bottom - rect.top);
+    if raw_width <= 0 || raw_height <= 0 {
         return None;
     }
-    let (width, height) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+    let (width, height) = (
+        u32::try_from(raw_width).ok()?,
+        u32::try_from(raw_height).ok()?,
+    );
     let raw = hwnd.0;
-    // SAFETY: bgra holds four bytes per pixel, and every GDI object made here is freed before the block ends.
+    // SAFETY: bgra holds 4 bytes per pixel; all GDI objects are freed before exit.
     unsafe {
         let screen = GetDC(raw);
         let mem = CreateCompatibleDC(screen);
-        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let bmp = CreateCompatibleBitmap(screen, raw_width, raw_height);
         let old = SelectObject(mem, bmp);
         let printed = PrintWindow(raw, mem, flags);
         let mut info = BitmapInfoHeader {
             size: u32::try_from(std::mem::size_of::<BitmapInfoHeader>()).unwrap_or(0),
-            width: w,
-            height: -h,
+            width: raw_width,
+            height: -raw_height,
             planes: 1,
             bit_count: 32,
             compression: 0,
@@ -154,7 +157,7 @@ fn grab(hwnd: HWND, flags: u32) -> Option<(u32, u32, Vec<u8>)> {
         DeleteObject(bmp);
         DeleteDC(mem);
         ReleaseDC(raw, screen);
-        if printed == 0 || lines != h {
+        if printed == 0 || lines != raw_height {
             return None;
         }
         let mut rgba = Vec::with_capacity(bgra.len());
@@ -162,16 +165,16 @@ fn grab(hwnd: HWND, flags: u32) -> Option<(u32, u32, Vec<u8>)> {
             rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
         let first = &rgba[..4];
-        if rgba.as_chunks::<4>().0.iter().all(|p| p == first) {
+        if rgba.as_chunks::<4>().0.iter().all(|pixel| pixel == first) {
             return None;
         }
         Some((width, height, rgba))
     }
 }
 
-fn save_png(path: &PathBuf, w: u32, h: u32, rgba: &[u8]) {
+fn save_png(path: &PathBuf, width: u32, height: u32, rgba: &[u8]) {
     let file = std::fs::File::create(path).unwrap();
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header().unwrap().write_image_data(rgba).unwrap();
@@ -243,9 +246,9 @@ where
         let hwnd = loop {
             let id = thread.load(Ordering::SeqCst);
             if id != 0
-                && let Some(h) = find_window(id, &title)
+                && let Some(found) = find_window(id, &title)
             {
-                break h;
+                break found;
             }
             if Instant::now() > deadline {
                 return Err("the dialog window never appeared".into());
@@ -255,11 +258,11 @@ where
         std::thread::sleep(Duration::from_millis(1200));
         let mut result = Err("PrintWindow gave an empty image with both flag sets".to_string());
         for flags in [PW_RENDERFULLCONTENT, 0] {
-            if let Some((w, h, rgba)) = grab(hwnd, flags) {
-                save_png(&path, w, h, &rgba);
+            if let Some((width, height, rgba)) = grab(hwnd, flags) {
+                save_png(&path, width, height, &rgba);
                 result = Ok(Shot {
-                    width: w,
-                    height: h,
+                    width,
+                    height,
                     flags,
                 });
                 break;

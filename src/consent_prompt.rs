@@ -44,12 +44,12 @@ pub fn prompt_parts(req: &Request) -> PromptParts {
         None if text.contains('\n') => (String::new(), Some(text.to_string())),
         None => (text.to_string(), None),
     };
-    let mut command = command.filter(|c| !c.is_empty());
+    let mut command = command.filter(|entry| !entry.is_empty());
     if shown.cut {
         match &mut command {
-            Some(c) => {
-                c.push('\n');
-                c.push_str(CUT_NOTE);
+            Some(entry) => {
+                entry.push('\n');
+                entry.push_str(CUT_NOTE);
             }
             None => command = Some(CUT_NOTE.to_string()),
         }
@@ -62,7 +62,7 @@ pub fn prompt_parts(req: &Request) -> PromptParts {
                 text.push('\n');
                 text.push_str(CUT_NOTE);
             }
-            Some(text).filter(|t| !t.is_empty())
+            Some(text).filter(|detail_text| !detail_text.is_empty())
         }
         None => command.clone(),
     };
@@ -76,10 +76,17 @@ pub fn prompt_parts(req: &Request) -> PromptParts {
         .category
         .map_or("run this kind of command", Category::label);
     let scope = match term {
-        Term::Once => "If you allow it, only this request goes ahead. They have to ask again for anything else."
-            .to_string(),
+        Term::Once => concat!(
+            "If you allow it, only this request goes ahead. ",
+            "They have to ask again for anything else."
+        )
+        .to_string(),
         term => format!(
-            "If you allow it, they can {granted} {}. For any other kind of change they have to ask you again.",
+            concat!(
+                "If you allow it, they can {} {}. ",
+                "For any other kind of change they have to ask you again."
+            ),
+            granted,
             term.text()
         ),
     };
@@ -176,7 +183,7 @@ async fn system_prompt_impl(
     });
     tokio::select! {
         joined = &mut task => {
-            joined.map_err(|e| ConsentError::Other(format!("consent prompt failed: {e}")))?
+            joined.map_err(|err| ConsentError::Other(format!("consent prompt failed: {err}")))?
         }
         () = cancel.cancelled() => {
             let deadline = Instant::now() + PROMPT_CLOSE_WAIT;
@@ -233,7 +240,10 @@ pub fn typed_question(term: Term) -> String {
             "Type y and press Enter to allow it. Press Enter on its own to say no: ".to_string()
         }
         term => format!(
-            "Type y and press Enter to allow it {}, or o to allow just this once. Press Enter on its own to say no: ",
+            concat!(
+                "Type y and press Enter to allow it {}, or o to allow just this once. ",
+                "Press Enter on its own to say no: "
+            ),
             term.text()
         ),
     }

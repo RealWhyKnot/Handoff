@@ -15,22 +15,22 @@ pub(super) fn local_specs() -> Vec<Spec> {
     let mut router = Router::new();
     capabilities::register_all(&mut router, None);
     let mut specs = router.specs();
-    specs.sort_by(|a, b| a.kind.cmp(&b.kind));
+    specs.sort_by(|left, right| left.kind.cmp(&right.kind));
     specs
 }
 
 pub(super) fn describe_command(kind: &str) -> i32 {
     let specs = local_specs();
-    if let Some(spec) = specs.iter().find(|s| s.kind == kind) {
+    if let Some(spec) = specs.iter().find(|spec| spec.kind == kind) {
         crate::outln!("{}", describe_spec(spec));
         0
     } else {
         let close: Vec<&str> = specs
             .iter()
-            .map(|s| s.kind.as_str())
-            .filter(|k| {
+            .map(|spec| spec.kind.as_str())
+            .filter(|entry_kind| {
                 let group = kind.split('.').next().unwrap_or(kind);
-                k.starts_with(&format!("{group}."))
+                entry_kind.starts_with(&format!("{group}."))
             })
             .collect();
         if close.is_empty() {
@@ -70,10 +70,13 @@ pub fn describe_spec(spec: &Spec) -> String {
     out.push(String::new());
     let category = category_for(&spec.kind);
     match category {
-        Some(c) => out.push(format!(
-            "This changes the computer. Handoff asks the person at the computer first. A yes lets the helper {} {}.",
-            c.label(),
-            consent::scope_text(Some(c))
+        Some(category) => out.push(format!(
+            concat!(
+                "This changes the computer. Handoff asks the person at the computer first. ",
+                "A yes lets the helper {} {}."
+            ),
+            category.label(),
+            consent::scope_text(Some(category))
         )),
         None if spec.risky => out.push("This can change the computer.".to_string()),
         None => out.push("This only reads information. It doesn't change anything.".to_string()),
@@ -98,24 +101,24 @@ pub fn describe_spec(spec: &Spec) -> String {
     let rows: Vec<Vec<String>> = spec
         .params
         .iter()
-        .map(|p| {
-            let allowed = if p.enum_values.is_empty() {
-                match (p.min, p.max) {
+        .map(|parameter| {
+            let allowed = if parameter.enum_values.is_empty() {
+                match (parameter.min, parameter.max) {
                     (Some(lo), Some(hi)) => format!("{lo} to {hi}"),
                     (Some(lo), None) => format!("{lo} or more"),
                     (None, Some(hi)) => format!("up to {hi}"),
                     (None, None) => String::new(),
                 }
             } else {
-                p.enum_values.join(", ")
+                parameter.enum_values.join(", ")
             };
             vec![
-                p.name.clone(),
-                param_type(p.kind).to_string(),
-                if p.required { "yes" } else { "no" }.to_string(),
-                p.default.as_ref().map_or_default(cell),
+                parameter.name.clone(),
+                param_type(parameter.kind).to_string(),
+                if parameter.required { "yes" } else { "no" }.to_string(),
+                parameter.default.as_ref().map_or_default(cell),
                 allowed,
-                p.description.clone(),
+                parameter.description.clone(),
             ]
         })
         .collect();
@@ -141,14 +144,14 @@ pub(super) fn describe(err: &reqwest::Error, method: &str, url: &str) -> String 
 pub(super) async fn exec_list(relay: &str, token: &str, deadline: Instant) -> i32 {
     let url = format!("{relay}/api/sessions/{token}/meta");
     let http = match client() {
-        Ok(c) => c,
+        Ok(client) => client,
         Err(err) => {
             crate::errln!("{err}");
             return 1;
         }
     };
-    let resp = match http.get(&url).timeout(remaining(deadline)).send().await {
-        Ok(r) => r,
+    let response = match http.get(&url).timeout(remaining(deadline)).send().await {
+        Ok(response) => response,
         Err(err) => {
             crate::errln!(
                 "request failed: {}",
@@ -158,15 +161,15 @@ pub(super) async fn exec_list(relay: &str, token: &str, deadline: Instant) -> i3
         }
     };
 
-    let body = match resp.bytes().await {
-        Ok(b) => b,
+    let body = match response.bytes().await {
+        Ok(bytes) => bytes,
         Err(err) => {
             crate::errln!("could not read session metadata: {err}");
             return 1;
         }
     };
     let meta: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
+        Ok(value) => value,
         Err(err) => {
             crate::errln!("could not read session metadata: {err}");
             return 1;

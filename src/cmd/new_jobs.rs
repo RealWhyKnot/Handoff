@@ -237,7 +237,11 @@ impl Jobs {
             Ok(Delivery::Queued) => {
                 tracing::info!("command result queued sid={} id={}", self.sid, cmd.id);
                 console::line(&format!(
-                    "{}  The connection dropped before this result was sent. Handoff will send it when it reconnects, but the helper may need to run the command again.",
+                    concat!(
+                        "{}  The connection dropped before this result was sent. ",
+                        "Handoff will send it when it reconnects, ",
+                        "but the helper may need to run the command again."
+                    ),
                     tag(num)
                 ));
             }
@@ -311,7 +315,8 @@ impl Jobs {
             cap: cmd.kind.clone(),
             args: audit::trim_args(&cmd.extras),
             consent: decision.as_str().to_string(),
-            consent_scope: category_for(&cmd.kind).map_or_default(|c| c.as_str().to_string()),
+            consent_scope: category_for(&cmd.kind)
+                .map_or_default(|category| category.as_str().to_string()),
             result: result.to_string(),
             elapsed_ms: out.elapsed_ms,
             detail: out.error.clone(),

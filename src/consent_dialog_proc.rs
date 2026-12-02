@@ -137,20 +137,20 @@ unsafe extern "system" fn edit_proc(
 }
 
 fn create_children(hwnd: HWND, st: &mut State) {
-    for c in &st.children {
-        let text = HSTRING::from(crlf(&c.text));
-        let menu = std::ptr::without_provenance_mut(usize::try_from(c.id).unwrap_or(0));
+    for item in &st.children {
+        let text = HSTRING::from(crlf(&item.text));
+        let menu = std::ptr::without_provenance_mut(usize::try_from(item.id).unwrap_or(0));
         // SAFETY: hwnd is the live dialog window, and class and text outlive the call.
         let child = unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(c.ex),
-                c.class,
+                WINDOW_EX_STYLE(item.ex),
+                item.class,
                 &text,
-                WINDOW_STYLE(c.style) | WS_CHILD | WS_VISIBLE,
-                c.rect.left,
-                c.rect.top,
-                c.rect.right - c.rect.left,
-                c.rect.bottom - c.rect.top,
+                WINDOW_STYLE(item.style) | WS_CHILD | WS_VISIBLE,
+                item.rect.left,
+                item.rect.top,
+                item.rect.right - item.rect.left,
+                item.rect.bottom - item.rect.top,
                 Some(hwnd),
                 Some(HMENU(menu)),
                 None,
@@ -163,25 +163,25 @@ fn create_children(hwnd: HWND, st: &mut State) {
             SendMessageW(
                 child,
                 WM_SETFONT,
-                Some(WPARAM(c.font.0.addr())),
+                Some(WPARAM(item.font.0.addr())),
                 Some(LPARAM(1)),
             );
         }
-        if c.id == ID_DETAIL {
-            // SAFETY: child is a live edit box, and edit_proc removes itself when the box is destroyed.
+        if item.id == ID_DETAIL {
+            // SAFETY: child is a live edit box; edit_proc removes itself on destroy.
             unsafe {
                 SendMessageW(child, EM_SETLIMITTEXT, Some(WPARAM(0)), Some(LPARAM(0)));
                 let _ = SetWindowTextW(child, &text);
                 let _ = SetWindowSubclass(child, Some(edit_proc), EDIT_SUBCLASS, 0);
             }
         }
-        if c.class != w!("BUTTON") {
-            st.statics.push((child, c.role));
+        if item.class != w!("BUTTON") {
+            st.statics.push((child, item.role));
         }
-        if matches!(c.role, Role::Footer) {
+        if matches!(item.role, Role::Footer) {
             st.footer = Some(child);
         }
-        if c.id == ID_NO {
+        if item.id == ID_NO {
             // SAFETY: child is a live window on this thread.
             unsafe {
                 let _ = SetFocus(Some(child));
@@ -237,11 +237,11 @@ pub(super) unsafe extern "system" fn proc_(
                     let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
                     if secs != st.shown_secs {
                         st.shown_secs = secs;
-                        if let Some(f) = st.footer {
+                        if let Some(footer) = st.footer {
                             let text = HSTRING::from(countdown_text(left));
-                            // SAFETY: f is the footer label, a live child of this window.
+                            // SAFETY: footer is the footer label, a live child of this window.
                             unsafe {
-                                let _ = SetWindowTextW(f, &text);
+                                let _ = SetWindowTextW(footer, &text);
                             }
                         }
                     }
@@ -268,8 +268,8 @@ pub(super) unsafe extern "system" fn proc_(
             let role = st
                 .statics
                 .iter()
-                .find(|(h, _)| *h == child)
-                .map_or(Role::Plain, |(_, r)| *r);
+                .find(|(handle, _)| *handle == child)
+                .map_or(Role::Plain, |(_, role)| *role);
             // SAFETY: for WM_CTLCOLORSTATIC the WPARAM is the child's live device context.
             unsafe {
                 match role {
@@ -312,8 +312,8 @@ fn paint(hwnd: HWND, st: &State) {
         FillRect(dc, &rect(0, st.band_top, st.width, 1), st.line);
         FillRect(dc, &rect(0, st.footer_top, st.width, 1), st.line);
         if let Ok(icon) = LoadIconW(None, IDI_WARNING) {
-            let (x, y, s) = st.icon_at;
-            let _ = DrawIconEx(dc, x, y, icon, s, s, 0, None, DI_NORMAL);
+            let (left, top, size) = st.icon_at;
+            let _ = DrawIconEx(dc, left, top, icon, size, size, 0, None, DI_NORMAL);
         }
         let _ = EndPaint(hwnd, &raw const ps);
     }

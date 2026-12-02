@@ -14,14 +14,14 @@ pub struct ParsedVersion {
 
 #[must_use]
 pub fn parse_version(input: &str) -> Option<ParsedVersion> {
-    let s = input.trim();
-    let s = s.strip_prefix('v').unwrap_or(s);
-    if s.is_empty() {
+    let trimmed = input.trim();
+    let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    if trimmed.is_empty() {
         return None;
     }
-    let (number, suffix) = match s.split_once('-') {
-        Some((n, sfx)) => (n, sfx.to_string()),
-        None => (s, String::new()),
+    let (number, suffix) = match trimmed.split_once('-') {
+        Some((numbers, suffix)) => (numbers, suffix.to_string()),
+        None => (trimmed, String::new()),
     };
     let fields: Vec<&str> = number.split('.').collect();
     if fields.len() != 4 {
@@ -30,7 +30,7 @@ pub fn parse_version(input: &str) -> Option<ParsedVersion> {
     let mut parts = [0u64; 4];
     for (slot, field) in parts.iter_mut().zip(&fields) {
         let digits = field.strip_prefix('+').unwrap_or(field);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
         *slot = digits.parse().ok()?;
@@ -39,17 +39,17 @@ pub fn parse_version(input: &str) -> Option<ParsedVersion> {
 }
 
 #[must_use]
-pub fn compare_versions(a: &ParsedVersion, b: &ParsedVersion) -> i32 {
-    match a.parts.cmp(&b.parts) {
+pub fn compare_versions(left: &ParsedVersion, right: &ParsedVersion) -> i32 {
+    match left.parts.cmp(&right.parts) {
         Ordering::Less => return -1,
         Ordering::Greater => return 1,
         Ordering::Equal => {}
     }
-    if a.suffix == b.suffix {
+    if left.suffix == right.suffix {
         0
-    } else if a.suffix.is_empty() {
+    } else if left.suffix.is_empty() {
         1
-    } else if b.suffix.is_empty() || a.suffix < b.suffix {
+    } else if right.suffix.is_empty() || left.suffix < right.suffix {
         -1
     } else {
         1
@@ -133,10 +133,14 @@ mod tests {
             ("2026.8.18.0-22EE", "2026.8.18.0", -1),
             ("2026.8.18.0", "2026.8.18.0-22EE", 1),
         ];
-        for (a, b, want) in cases {
-            let pa = parse_version(a).unwrap();
-            let pb = parse_version(b).unwrap();
-            assert_eq!(compare_versions(&pa, &pb), want, "{a} vs {b}");
+        for (version_a, version_b, want) in cases {
+            let pa = parse_version(version_a).unwrap();
+            let pb = parse_version(version_b).unwrap();
+            assert_eq!(
+                compare_versions(&pa, &pb),
+                want,
+                "{version_a} vs {version_b}"
+            );
         }
     }
 

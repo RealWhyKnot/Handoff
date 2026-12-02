@@ -19,14 +19,14 @@ pub fn embedded() -> bool {
 }
 
 pub fn path() -> Result<PathBuf, String> {
-    if let Ok(p) = extract_once() {
-        return Ok(p);
+    if let Ok(exe) = extract_once() {
+        return Ok(exe);
     }
-    if let Some(p) = util::look_path("picotool") {
-        return Ok(p);
+    if let Some(exe) = util::look_path("picotool") {
+        return Ok(exe);
     }
-    if let Some(p) = util::look_path("picotool.exe") {
-        return Ok(p);
+    if let Some(exe) = util::look_path("picotool.exe") {
+        return Ok(exe);
     }
     Err("picotool not embedded and not on PATH (winget install raspberrypi.picotool)".to_string())
 }
@@ -46,21 +46,21 @@ fn extract_once() -> Result<PathBuf, String> {
     let mut state = EXTRACTED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(p) = &state.path {
-        return Ok(p.clone());
+    if let Some(exe) = &state.path {
+        return Ok(exe.clone());
     }
-    if let Some(e) = &state.error {
-        return Err(e.clone());
+    if let Some(err) = &state.error {
+        return Err(err.clone());
     }
     match extract(DATA, &std::env::temp_dir().join("handoff")) {
-        Ok(p) => {
-            state.path = Some(p.clone());
-            Ok(p)
+        Ok(exe) => {
+            state.path = Some(exe.clone());
+            Ok(exe)
         }
-        Err(e) => {
-            state.error = Some(e.clone());
+        Err(err) => {
+            state.error = Some(err.clone());
             drop(state);
-            Err(e)
+            Err(err)
         }
     }
 }
@@ -69,7 +69,7 @@ fn extract(data: &[u8], dir: &std::path::Path) -> Result<PathBuf, String> {
     if data.is_empty() {
         return Err("not embedded".to_string());
     }
-    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|err| format!("create {}: {err}", dir.display()))?;
 
     let sum = Sha256::digest(data);
     let name = format!("picotool-{}.exe", hex(&sum[..6]));
@@ -79,19 +79,19 @@ fn extract(data: &[u8], dir: &std::path::Path) -> Result<PathBuf, String> {
         return Ok(out);
     }
     let tmp = PathBuf::from(format!("{}.part", out.display()));
-    fs::write(&tmp, data).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(e) = fs::rename(&tmp, &out) {
+    fs::write(&tmp, data).map_err(|err| format!("write {}: {err}", tmp.display()))?;
+    if let Err(err) = fs::rename(&tmp, &out) {
         let _ = fs::remove_file(&tmp);
         if !out.exists() {
-            return Err(e.to_string());
+            return Err(err.to_string());
         }
     }
     Ok(out)
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut out, b| {
-        write!(out, "{b:02x}").expect("writing to a String cannot fail");
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        write!(out, "{byte:02x}").expect("writing to a String cannot fail");
         out
     })
 }

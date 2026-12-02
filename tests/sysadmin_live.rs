@@ -9,22 +9,22 @@ use handoff::consent::{Ledger, Prompt};
 use handoff::dispatch::{Args, Ctx, Router};
 use serde_json::{Value, json};
 
-fn args(v: Value) -> Args {
-    serde_json::from_value(v).unwrap_or_default()
+fn args(value: Value) -> Args {
+    serde_json::from_value(value).unwrap_or_default()
 }
 
 fn router() -> Router {
-    let mut r = Router::new();
-    app::register(&mut r);
-    evt::register(&mut r);
-    proc::register(&mut r);
-    ps::register(&mut r);
-    reg::register(&mut r);
-    sec::register(&mut r);
-    startup::register(&mut r);
-    storage::register(&mut r);
-    task::register(&mut r);
-    r
+    let mut router = Router::new();
+    app::register(&mut router);
+    evt::register(&mut router);
+    proc::register(&mut router);
+    ps::register(&mut router);
+    reg::register(&mut router);
+    sec::register(&mut router);
+    startup::register(&mut router);
+    storage::register(&mut router);
+    task::register(&mut router);
+    router
 }
 
 #[tokio::test]
@@ -32,7 +32,7 @@ async fn read_only_kinds_return_json_and_risky_kinds_obey_consent() {
     let prompt: Prompt =
         Arc::new(|_, _| Box::pin(async { Ok(handoff::consent::Answer::ForGrant) }));
     set_session_ledger(Arc::new(Ledger::new(prompt)));
-    let r = router();
+    let router = router();
 
     let reads = [
         ("storage.volumes", json!({"drive_letter": "C"})),
@@ -50,15 +50,19 @@ async fn read_only_kinds_return_json_and_risky_kinds_obey_consent() {
         ("svc.status", json!({"name": "EventLog"})),
         (
             "reg.query",
-            json!({"hive": "HKLM", "key": "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "value": "ProductName"}),
+            json!({
+                "hive": "HKLM",
+                "key": "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                "value": "ProductName"
+            }),
         ),
     ];
-    for (kind, a) in reads {
-        let out = r.dispatch(Ctx::default(), kind, args(a)).await;
+    for (kind, item) in reads {
+        let out = router.dispatch(Ctx::default(), kind, args(item)).await;
         assert!(out.ok, "{kind}: {}", out.error);
     }
 
-    let out = r
+    let out = router
         .dispatch(
             Ctx::default(),
             "ps.exec",
@@ -75,7 +79,7 @@ async fn read_only_kinds_return_json_and_risky_kinds_obey_consent() {
         .spawn()
         .expect("spawn ping");
     let pid = child.id();
-    let out = r
+    let out = router
         .dispatch(Ctx::default(), "proc.kill", args(json!({"pid": pid})))
         .await;
     if !out.ok {
@@ -90,13 +94,15 @@ async fn read_only_kinds_return_json_and_risky_kinds_obey_consent() {
 
 #[tokio::test]
 async fn svc_control_validates_before_asking() {
-    let r = router();
-    for a in [
+    let router = router();
+    for item in [
         json!({"action": "start"}),
         json!({"name": "Spooler", "action": "obliterate"}),
         json!({"name": "Spooler"}),
     ] {
-        let out = r.dispatch(Ctx::default(), "svc.control", args(a)).await;
+        let out = router
+            .dispatch(Ctx::default(), "svc.control", args(item))
+            .await;
         assert!(!out.ok);
     }
 }

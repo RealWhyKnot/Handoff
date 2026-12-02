@@ -6,33 +6,33 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[must_use]
-pub fn millis_i64(d: std::time::Duration) -> i64 {
-    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+pub fn millis_i64(duration: std::time::Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
 #[must_use]
-pub fn count_u64(n: usize) -> u64 {
-    u64::try_from(n).unwrap_or(u64::MAX)
+pub fn count_u64(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
 }
 
 #[must_use]
-pub fn count_i64(n: usize) -> i64 {
-    i64::try_from(n).unwrap_or(i64::MAX)
+pub fn count_i64(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
 #[must_use]
-pub fn size_usize(n: u64) -> usize {
-    usize::try_from(n).unwrap_or(usize::MAX)
+pub fn size_usize(size: u64) -> usize {
+    usize::try_from(size).unwrap_or(usize::MAX)
 }
 
 #[must_use]
-pub fn positive_u64(n: i64) -> u64 {
-    u64::try_from(n).unwrap_or(0)
+pub fn positive_u64(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
 }
 
 #[must_use]
-pub fn to_usize(n: u32) -> usize {
-    usize::try_from(n).unwrap_or(usize::MAX)
+pub fn to_usize(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 #[must_use]
@@ -50,34 +50,34 @@ pub fn unique_id(prefix: &str) -> String {
 #[must_use]
 pub fn now_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => millis_i64(d),
-        Err(e) => -millis_i64(e.duration()),
+        Ok(elapsed) => millis_i64(elapsed),
+        Err(err) => -millis_i64(err.duration()),
     }
 }
 
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let doe = shifted.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
+    let year = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = u32::try_from(doy - (153 * mp + 2) / 5 + 1)
+    let day = u32::try_from(doy - (153 * mp + 2) / 5 + 1)
         .expect("the day of a month is between 1 and 31");
-    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 })
+    let month = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 })
         .expect("the month of a year is between 1 and 12");
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 #[must_use]
 pub fn format_utc_ms(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let millis = ms.rem_euclid(1000);
-    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
+    let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
     let rem = secs.rem_euclid(86_400);
     format!(
-        "{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
         rem / 3600,
         (rem % 3600) / 60,
         rem % 60
@@ -86,8 +86,8 @@ pub fn format_utc_ms(ms: i64) -> String {
 
 #[must_use]
 pub fn format_utc_day(ms: i64) -> String {
-    let (y, mo, d) = civil_from_days(ms.div_euclid(1000).div_euclid(86_400));
-    format!("{y:04}-{mo:02}-{d:02}")
+    let (year, month, day) = civil_from_days(ms.div_euclid(1000).div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 #[must_use]
@@ -104,8 +104,8 @@ pub fn utc_day() -> String {
 pub fn first_non_empty(values: &[&str]) -> String {
     values
         .iter()
-        .map(|v| v.trim())
-        .find(|v| !v.is_empty())
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
         .unwrap_or("")
         .to_string()
 }
@@ -166,15 +166,15 @@ pub fn look_path(name: &str) -> Option<PathBuf> {
         };
         pathext
             .split(';')
-            .filter(|e| !e.is_empty())
+            .filter(|extension| !extension.is_empty())
             .map(std::string::ToString::to_string)
             .collect()
     } else {
         vec![String::new()]
     };
     for dir in std::env::split_paths(&path) {
-        for ext in &exts {
-            let candidate = dir.join(format!("{name}{ext}"));
+        for extension in &exts {
+            let candidate = dir.join(format!("{name}{extension}"));
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -210,47 +210,49 @@ pub fn hostname() -> String {
 }
 
 #[must_use]
-pub fn go_float_string(f: f64) -> String {
-    if f == 0.0 {
+pub fn go_float_string(number: f64) -> String {
+    if number == 0.0 {
         return "0".to_string();
     }
-    if !f.is_finite() {
-        return if f.is_nan() {
+    if !number.is_finite() {
+        return if number.is_nan() {
             "NaN".to_string()
-        } else if f > 0.0 {
+        } else if number > 0.0 {
             "+Inf".to_string()
         } else {
             "-Inf".to_string()
         };
     }
-    let sci = format!("{f:e}");
+    let sci = format!("{number:e}");
     let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
     if (-4..6).contains(&exp) {
-        return format!("{f}");
+        return format!("{number}");
     }
     let sign = if exp < 0 { '-' } else { '+' };
     format!("{mantissa}e{sign}{:02}", exp.abs())
 }
 
 #[must_use]
-pub fn go_value_string(v: &serde_json::Value) -> String {
-    match v {
+pub fn go_value_string(value: &serde_json::Value) -> String {
+    match value {
         serde_json::Value::Null => "<nil>".to_string(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Number(n) if n.is_f64() => go_float_string(n.as_f64().unwrap_or(0.0)),
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Bool(flag) => flag.to_string(),
+        serde_json::Value::Number(number) if number.is_f64() => {
+            go_float_string(number.as_f64().unwrap_or(0.0))
+        }
+        serde_json::Value::Number(number) => number.to_string(),
+        serde_json::Value::String(text) => text.clone(),
         other => other.to_string(),
     }
 }
 
 #[must_use]
-pub fn go_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+pub fn go_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
-    for c in s.chars() {
-        match c {
+    for character in text.chars() {
+        match character {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
@@ -260,10 +262,10 @@ pub fn go_quote(s: &str) -> String {
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
             '\u{b}' => out.push_str("\\v"),
-            c if u32::from(c) < 0x20 || u32::from(c) == 0x7f => {
-                let _ = write!(out, "\\x{:02x}", u32::from(c));
+            character if u32::from(character) < 0x20 || u32::from(character) == 0x7f => {
+                let _ = write!(out, "\\x{:02x}", u32::from(character));
             }
-            c => out.push(c),
+            character => out.push(character),
         }
     }
     out.push('"');
@@ -271,8 +273,8 @@ pub fn go_quote(s: &str) -> String {
 }
 
 #[must_use]
-pub fn go_json_escape_html(s: &str) -> String {
-    s.replace('<', "\\u003c")
+pub fn go_json_escape_html(text: &str) -> String {
+    text.replace('<', "\\u003c")
         .replace('>', "\\u003e")
         .replace('&', "\\u0026")
         .replace('\u{2028}', "\\u2028")
@@ -280,18 +282,18 @@ pub fn go_json_escape_html(s: &str) -> String {
 }
 
 #[must_use]
-pub fn go_pretty_json(v: &serde_json::Value) -> String {
-    go_json_escape_html(&serde_json::to_string_pretty(v).unwrap_or_default())
+pub fn go_pretty_json(value: &serde_json::Value) -> String {
+    go_json_escape_html(&serde_json::to_string_pretty(value).unwrap_or_default())
 }
 
 pub fn parse_go_duration(input: &str) -> Option<std::time::Duration> {
     let mut rest = input;
     let mut negative = false;
-    if let Some(r) = rest.strip_prefix('-') {
+    if let Some(tail) = rest.strip_prefix('-') {
         negative = true;
-        rest = r;
-    } else if let Some(r) = rest.strip_prefix('+') {
-        rest = r;
+        rest = tail;
+    } else if let Some(tail) = rest.strip_prefix('+') {
+        rest = tail;
     }
     if rest == "0" {
         return Some(std::time::Duration::ZERO);
@@ -308,24 +310,24 @@ pub fn parse_go_duration(input: &str) -> Option<std::time::Duration> {
             rest[..int_len].parse().ok()?
         };
         rest = &rest[int_len..];
-        let mut frac_digits = "";
+        let mut fraction_digits = "";
         let mut had_frac = false;
-        if let Some(r) = rest.strip_prefix('.') {
-            let frac_len = r.bytes().take_while(u8::is_ascii_digit).count();
-            frac_digits = &r[..frac_len];
-            rest = &r[frac_len..];
+        if let Some(tail) = rest.strip_prefix('.') {
+            let fraction_length = tail.bytes().take_while(u8::is_ascii_digit).count();
+            fraction_digits = &tail[..fraction_length];
+            rest = &tail[fraction_length..];
             had_frac = true;
         }
         if int_len == 0 && !had_frac {
             return None;
         }
-        if int_len == 0 && frac_digits.is_empty() {
+        if int_len == 0 && fraction_digits.is_empty() {
             return None;
         }
         let unit_len = rest
             .char_indices()
-            .find(|(_, c)| c.is_ascii_digit() || *c == '.')
-            .map_or(rest.len(), |(i, _)| i);
+            .find(|(_, character)| character.is_ascii_digit() || *character == '.')
+            .map_or(rest.len(), |(index, _)| index);
         let unit: u128 = match &rest[..unit_len] {
             "ns" => 1,
             "us" | "\u{b5}s" | "\u{3bc}s" => 1_000,
@@ -337,8 +339,8 @@ pub fn parse_go_duration(input: &str) -> Option<std::time::Duration> {
         };
         rest = &rest[unit_len..];
         let mut nanos = int_part.checked_mul(unit)?;
-        if !frac_digits.is_empty() {
-            let digits = &frac_digits[..frac_digits.len().min(18)];
+        if !fraction_digits.is_empty() {
+            let digits = &fraction_digits[..fraction_digits.len().min(18)];
             let frac: u128 = digits.parse().ok()?;
             nanos += frac * unit / 10u128.pow(u32::try_from(digits.len()).ok()?);
         }
@@ -350,10 +352,10 @@ pub fn parse_go_duration(input: &str) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_nanos(u64::try_from(total).ok()?))
 }
 
-fn fmt_frac(v: u128, prec: u32) -> String {
+fn format_fraction(value: u128, prec: u32) -> String {
     let div = 10u128.pow(prec);
-    let int = v / div;
-    let frac = v % div;
+    let int = value / div;
+    let frac = value % div;
     if frac == 0 {
         return int.to_string();
     }
@@ -362,8 +364,8 @@ fn fmt_frac(v: u128, prec: u32) -> String {
 }
 
 #[must_use]
-pub fn go_duration_string(d: std::time::Duration) -> String {
-    let nanos = d.as_nanos();
+pub fn go_duration_string(duration: std::time::Duration) -> String {
+    let nanos = duration.as_nanos();
     if nanos == 0 {
         return "0s".to_string();
     }
@@ -371,12 +373,12 @@ pub fn go_duration_string(d: std::time::Duration) -> String {
         return if nanos < 1_000 {
             format!("{nanos}ns")
         } else if nanos < 1_000_000 {
-            format!("{}\u{b5}s", fmt_frac(nanos, 3))
+            format!("{}\u{b5}s", format_fraction(nanos, 3))
         } else {
-            format!("{}ms", fmt_frac(nanos, 6))
+            format!("{}ms", format_fraction(nanos, 6))
         };
     }
-    let secs = fmt_frac(nanos % 60_000_000_000, 9);
+    let secs = format_fraction(nanos % 60_000_000_000, 9);
     let total_minutes = nanos / 60_000_000_000;
     let mut out = format!("{secs}s");
     if total_minutes > 0 {

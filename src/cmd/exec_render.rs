@@ -8,7 +8,7 @@ pub(super) const MAX_CELL: usize = 60;
 
 pub(super) fn reply_field(reply: &Reply, key: &str) -> String {
     match reply.get(key) {
-        Some(v) => util::go_value_string(v),
+        Some(value) => util::go_value_string(value),
         None => "<nil>".to_string(),
     }
 }
@@ -67,7 +67,7 @@ pub(super) fn print_exec_result(reply: &Reply, ok: bool) {
     }
     match reply.get("result") {
         None | Some(Value::Null) => crate::outln!("ok"),
-        Some(Value::String(s)) => crate::outln!("{s}"),
+        Some(Value::String(text)) => crate::outln!("{text}"),
         Some(other) => match render_table(other) {
             Some(text) => crate::outln!("{text}"),
             None => crate::outln!("{}", util::go_pretty_json(other)),
@@ -84,11 +84,11 @@ pub(super) fn native_exit_note(reply: &Reply) -> Option<String> {
         .then(|| format!("note: the last program or script it called exited with code {code}"))
 }
 
-pub(super) fn cell(v: &Value) -> String {
-    match v {
+pub(super) fn cell(value: &Value) -> String {
+    match value {
         Value::Null => String::new(),
-        Value::String(s) => s.trim().to_string(),
-        Value::Number(_) | Value::Bool(_) => util::go_value_string(v),
+        Value::String(text) => text.trim().to_string(),
+        Value::Number(_) | Value::Bool(_) => util::go_value_string(value),
         other => serde_json::to_string(other).unwrap_or_default(),
     }
 }
@@ -112,7 +112,7 @@ fn rows_of(list: &[Value]) -> Option<(Vec<String>, Vec<Vec<String>>)> {
         }
     }
     if headers.is_empty() {
-        let rows = list.iter().map(|v| vec![cell(v)]).collect();
+        let rows = list.iter().map(|value| vec![cell(value)]).collect();
         return Some((vec!["Value".to_string()], rows));
     }
     let rows = list
@@ -120,7 +120,7 @@ fn rows_of(list: &[Value]) -> Option<(Vec<String>, Vec<Vec<String>>)> {
         .map(|item| match item {
             Value::Object(map) => headers
                 .iter()
-                .map(|h| map.get(h).map_or_default(cell))
+                .map(|header| map.get(header).map_or_default(cell))
                 .collect(),
             other => {
                 let mut row = vec![cell(other)];
@@ -142,8 +142,8 @@ pub fn render_table(result: &Value) -> Option<String> {
         Value::Object(map) => {
             let lists: Vec<(&String, &Vec<Value>)> = map
                 .iter()
-                .filter_map(|(k, v)| match v {
-                    Value::Array(list) if list.iter().any(Value::is_object) => Some((k, list)),
+                .filter_map(|(key, value)| match value {
+                    Value::Array(list) if list.iter().any(Value::is_object) => Some((key, list)),
                     _ => None,
                 })
                 .collect();
@@ -153,16 +153,16 @@ pub fn render_table(result: &Value) -> Option<String> {
             let (name, list) = lists[0];
             if map
                 .iter()
-                .any(|(k, v)| k != name && (v.is_object() || v.is_array()))
+                .any(|(key, value)| key != name && (value.is_object() || value.is_array()))
             {
                 return None;
             }
             let (headers, rows) = rows_of(list)?;
             let mut out = Vec::new();
             let width = map.keys().map(std::string::String::len).max().unwrap_or(0);
-            for (k, v) in map {
-                if k != name {
-                    out.push(format!("{}  {}", console::pad(k, width), cell(v)));
+            for (key, value) in map {
+                if key != name {
+                    out.push(format!("{}  {}", console::pad(key, width), cell(value)));
                 }
             }
             if !out.is_empty() {

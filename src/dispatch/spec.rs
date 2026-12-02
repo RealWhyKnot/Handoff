@@ -20,12 +20,12 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
-fn is_empty_vec<T>(v: &[T]) -> bool {
-    v.is_empty()
+fn is_empty_vec<T>(items: &[T]) -> bool {
+    items.is_empty()
 }
 
-fn is_empty_str(s: &str) -> bool {
-    s.is_empty()
+fn is_empty_str(text: &str) -> bool {
+    text.is_empty()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -114,7 +114,7 @@ impl Param {
     pub fn effective_max_bytes(&self) -> usize {
         match (self.max_bytes, self.kind) {
             (0, ParamType::String) => DEFAULT_STRING_MAX_BYTES,
-            (n, _) => n,
+            (limit, _) => limit,
         }
     }
 }
@@ -161,53 +161,53 @@ impl Spec {
         let mut clamped = Vec::new();
         let mut known: BTreeSet<&str> = BTreeSet::new();
 
-        for p in &self.params {
-            known.insert(&p.name);
-            let mut present = out.contains_key(&p.name);
+        for parameter in &self.params {
+            known.insert(&parameter.name);
+            let mut present = out.contains_key(&parameter.name);
             if !present {
-                for alias in &p.aliases {
+                for alias in &parameter.aliases {
                     known.insert(alias);
-                    if let Some(v) = out.remove(alias) {
-                        out.insert(p.name.clone(), v);
+                    if let Some(value) = out.remove(alias) {
+                        out.insert(parameter.name.clone(), value);
                         present = true;
                         break;
                     }
                 }
             }
 
-            let blank_enum = p.kind == ParamType::Enum
+            let blank_enum = parameter.kind == ParamType::Enum
                 && out
-                    .get(&p.name)
+                    .get(&parameter.name)
                     .and_then(Value::as_str)
-                    .is_some_and(|v| v.trim().is_empty());
-            if present && (blank_enum || out.get(&p.name).is_some_and(Value::is_null)) {
-                out.remove(&p.name);
+                    .is_some_and(|value| value.trim().is_empty());
+            if present && (blank_enum || out.get(&parameter.name).is_some_and(Value::is_null)) {
+                out.remove(&parameter.name);
                 present = false;
             }
 
             if !present {
-                if p.required {
-                    return Err(format!("{}: '{}' is required", self.kind, p.name));
+                if parameter.required {
+                    return Err(format!("{}: '{}' is required", self.kind, parameter.name));
                 }
-                if let Some(default) = &p.default {
-                    out.insert(p.name.clone(), default.clone());
+                if let Some(default) = &parameter.default {
+                    out.insert(parameter.name.clone(), default.clone());
                 }
                 continue;
             }
 
-            let raw = out[&p.name].clone();
-            let (normalized, clamp) = bind_one(&self.kind, p, raw)?;
-            out.insert(p.name.clone(), normalized);
-            if let Some(c) = clamp {
-                clamped.push(c);
+            let raw = out[&parameter.name].clone();
+            let (normalized, clamp) = bind_one(&self.kind, parameter, raw)?;
+            out.insert(parameter.name.clone(), normalized);
+            if let Some(clamped_value) = clamp {
+                clamped.push(clamped_value);
             }
         }
 
         let mut ignored = Vec::new();
         if !self.params.is_empty() {
-            for k in out.keys() {
-                if !known.contains(k.as_str()) {
-                    ignored.push(k.clone());
+            for key in out.keys() {
+                if !known.contains(key.as_str()) {
+                    ignored.push(key.clone());
                 }
             }
         }
@@ -219,65 +219,68 @@ impl Spec {
     }
 }
 
-fn bind_one(kind: &str, p: &Param, raw: Value) -> Result<(Value, Option<Clamp>), String> {
-    match p.kind {
+fn bind_one(kind: &str, parameter: &Param, raw: Value) -> Result<(Value, Option<Clamp>), String> {
+    match parameter.kind {
         ParamType::Int => {
             let Some(original) = raw.as_i64() else {
-                return Err(format!("{kind}: '{}' must be a number", p.name));
+                return Err(format!("{kind}: '{}' must be a number", parameter.name));
             };
-            let mut n = original;
-            if let Some(min) = p.min
-                && n < min
+            let mut bounded = original;
+            if let Some(min) = parameter.min
+                && bounded < min
             {
-                n = min;
+                bounded = min;
             }
-            if let Some(max) = p.max
-                && n > max
+            if let Some(max) = parameter.max
+                && bounded > max
             {
-                n = max;
+                bounded = max;
             }
-            let clamp = (n != original).then(|| Clamp {
-                param: p.name.clone(),
+            let clamp = (bounded != original).then(|| Clamp {
+                param: parameter.name.clone(),
                 from: original,
-                to: n,
+                to: bounded,
             });
-            Ok((Value::from(n), clamp))
+            Ok((Value::from(bounded), clamp))
         }
         ParamType::Bool => {
             if raw.is_boolean() {
                 Ok((raw, None))
             } else {
-                Err(format!("{kind}: '{}' must be true or false", p.name))
+                Err(format!(
+                    "{kind}: '{}' must be true or false",
+                    parameter.name
+                ))
             }
         }
         ParamType::Enum => {
-            let Some(v) = raw.as_str() else {
-                return Err(format!("{kind}: '{}' must be a string", p.name));
+            let Some(value) = raw.as_str() else {
+                return Err(format!("{kind}: '{}' must be a string", parameter.name));
             };
-            if let Some(allowed) = p
+            if let Some(allowed) = parameter
                 .enum_values
                 .iter()
-                .find(|allowed| allowed.eq_ignore_ascii_case(v.trim()))
+                .find(|allowed| allowed.eq_ignore_ascii_case(value.trim()))
             {
                 Ok((Value::from(allowed.as_str()), None))
             } else {
                 Err(format!(
                     "{kind}: '{}' must be one of: {}",
-                    p.name,
-                    p.enum_values.join(", ")
+                    parameter.name,
+                    parameter.enum_values.join(", ")
                 ))
             }
         }
         ParamType::String | ParamType::BytesBase64 => {
-            let Some(v) = raw.as_str() else {
-                return Err(format!("{kind}: '{}' must be a string", p.name));
+            let Some(value) = raw.as_str() else {
+                return Err(format!("{kind}: '{}' must be a string", parameter.name));
             };
-            let cap = p.effective_max_bytes();
-            if cap > 0 && v.len() > cap {
+            let cap = parameter.effective_max_bytes();
+            if cap > 0 && value.len() > cap {
                 return Err(format!(
                     "{kind}: '{}' is {} bytes; cap is {}",
-                    p.name,
-                    v.len(),
+                    parameter.name,
+                    value.len(),
                     cap
                 ));
             }
@@ -291,8 +294,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn args(v: Value) -> Map<String, Value> {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Map<String, Value> {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     fn list_spec() -> Spec {
@@ -482,7 +485,11 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&spec).unwrap(),
-            r#"{"kind":"x.y","label":"L","description":"D","risky":true,"default_timeout_ms":5,"params":[{"name":"a","type":"int","required":true,"default":1,"min":0,"max":9,"aliases":["b"],"description":"d"}]}"#
+            concat!(
+                r#"{"kind":"x.y","label":"L","description":"D","risky":true,"#,
+                r#""default_timeout_ms":5,"params":[{"name":"a","type":"int","required":true,"#,
+                r#""default":1,"min":0,"max":9,"aliases":["b"],"description":"d"}]}"#
+            )
         );
     }
 }
