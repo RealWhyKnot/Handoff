@@ -19,47 +19,54 @@
   <a href=".github/SECURITY.md">Security</a>
 </p>
 
-Handoff lets someone help with your Windows PC from their browser. You run `handoff.exe` and send the link it prints to the person helping you. They pick commands on the session page, the commands run on your PC, and the results show up on their screen. Your Handoff console lists every command they run and whether it worked.
+Let someone troubleshoot your Windows PC from their browser. Run `handoff.exe`, send them the session link it prints, and watch every command they run right in your console.
 
-Your PC only makes an outgoing connection to the relay at handoff.whyknot.dev, so there are no ports to open and no VPN to set up. The link is the only thing you share.
+Your PC only opens an outbound connection to `handoff.whyknot.dev`, so you don't need port forwarding or a VPN.
 
-## What the helper can do
+## Quick start
 
-Handoff has dozens of commands. They cover system and hardware info, network checks (ping, traceroute, DNS, HTTP, TLS, Wi-Fi, firewall), processes and services, event logs and drivers, the registry, Windows Update and Defender status, installed apps, startup items, scheduled tasks, printers, files, Raspberry Pi Pico boards and PowerShell. A helper can also open a tunnel to a port on your PC or to a device on your network, such as a router's admin page. The [command reference](https://handoff.whyknot.dev/docs#commands) lists each one with its options, and the same list is in the [OpenAPI description](https://handoff.whyknot.dev/openapi.json).
-
-## What needs your OK
-
-Anything that would change your PC waits for you to say yes: killing a process, controlling a service, creating, uploading or deleting files, running PowerShell, opening a tunnel, and putting a Pico into BOOTSEL mode or flashing, saving or resetting it. A yes allows that command for the rest of the session. A no blocks it until the session ends.
-
-If you only want them to look, start with `handoff new --consent deny`. That session turns down every request that would change the PC.
-
-Press Ctrl+C or `q` in the Handoff console to end the session.
-
-## Install
+Requires 64-bit Windows 10 or 11.
 
 1. Download `handoff.exe` from the [latest release](https://github.com/RealWhyKnot/Handoff/releases/latest).
-2. Run it. With no arguments it shows a menu, and `handoff new` starts a session straight away.
-3. Send the link it prints to the person helping you.
+2. Run it for the menu, or `handoff new` to start a session immediately.
+3. Send the printed link to whoever is helping you.
 
-Needs 64-bit Windows 10 or 11.
+Press `Ctrl+C` or `q` to end the session.
 
-To update, run `handoff update`. It downloads the new release next to the running exe and checks it against the SHA-256 published with the release. `handoff update --check` only tells you whether there is one. The menu and `handoff new` also check for updates when they start; set `HANDOFF_NO_UPDATE_CHECK=1` to turn that off.
+## What the helper can run
 
-To uninstall, delete `handoff.exe`. To remove everything it wrote, also delete `%APPDATA%\whyknot\handoff\` (config), `%LOCALAPPDATA%\whyknot\handoff\` (logs) and `%PROGRAMDATA%\whyknot\handoff\` (audit trail).
+Helpers can inspect hardware and system info, run network checks (ping, traceroute, DNS, HTTP, TLS, Wi-Fi, firewall), check processes, services, drivers, event logs, registry keys, Windows Update, Defender, installed apps, startup items, scheduled tasks, printers, files, Raspberry Pi Pico boards, and PowerShell, or tunnel to a port on your PC or local network (like a router admin page).
 
-## For helpers and scripts
+See the full list in the [command reference](https://handoff.whyknot.dev/docs#commands) or [OpenAPI spec](https://handoff.whyknot.dev/openapi.json).
 
-Open the link in any browser. From a terminal, `handoff connect <link>` opens it for you and `handoff exec <token> <kind>` runs one command and prints the result.
+## Consent and safety
 
-The relay has a public HTTP API, so a script can do the same thing:
+Anything that modifies your PC waits for your approval first: killing processes, changing services, uploading/creating/deleting files, running PowerShell, opening tunnels, or putting a Pico into BOOTSEL / flashing / saving / resetting it. Saying yes allows that command for the rest of the session; saying no blocks it until the session ends.
+
+For read-only help, start with `handoff new --consent deny` to automatically turn down all modifying commands.
+
+## Updating and uninstalling
+
+Run `handoff update` to download the latest release and verify its SHA-256 (`handoff update --check` checks without installing). Startup update checks can be disabled with `HANDOFF_NO_UPDATE_CHECK=1`.
+
+To uninstall, delete `handoff.exe`. To wipe saved files too, delete:
+- `%APPDATA%\whyknot\handoff\` (config)
+- `%LOCALAPPDATA%\whyknot\handoff\` (logs)
+- `%PROGRAMDATA%\whyknot\handoff\` (audit trail)
+
+## Helpers, CLI, and API
+
+Open the session link in a browser, or use the CLI:
+- `handoff connect <link>` opens a session from your terminal.
+- `handoff exec <token> <kind>` runs one command and prints the output.
+
+You can also script against the relay's HTTP API ([docs](https://handoff.whyknot.dev/docs), [OpenAPI](https://handoff.whyknot.dev/openapi.json)):
 
 ```sh
 curl -sS -X POST 'https://handoff.whyknot.dev/api/sessions/<view-token>/run' \
   -H 'Content-Type: application/json' \
   -d '{"kind":"sys.uptime"}'
 ```
-
-The [API docs](https://handoff.whyknot.dev/docs) cover every endpoint, and the OpenAPI description is at [/openapi.json](https://handoff.whyknot.dev/openapi.json).
 
 ## How it works
 
@@ -71,9 +78,11 @@ handoff.whyknot.dev    relay
 browser or script      the person helping
 ```
 
-`handoff new` creates a one-time session on the relay and keeps a WebSocket open to it. Commands from the helper go to the relay, then down that socket to your PC, and each result comes back the same way. The session ends when you close Handoff.
+`handoff new` creates a one-time session on the relay and keeps an outbound WebSocket open until you close the app.
 
-## Building from source
+## Building
+
+Requires Rust (version pinned in `rust-toolchain.toml`).
 
 ```powershell
 git clone https://github.com/RealWhyKnot/Handoff
@@ -81,14 +90,14 @@ cd Handoff
 cargo build --release
 ```
 
-The exe ends up at `target/release/handoff.exe`. `rust-toolchain.toml` pins the Rust version. The `pico.*` commands use the `picotool` on the host's PATH. To build it into the exe instead:
+Output goes to `target/release/handoff.exe`. `pico.*` commands use `picotool` from `PATH`, or you can embed it into the binary:
 
 ```powershell
 ./scripts/fetch-picotool.ps1
 cargo build --release --features embed_picotool
 ```
 
-Found a bug or want a change? Open an [issue](https://github.com/RealWhyKnot/Handoff/issues/new) first. [CONTRIBUTING.md](CONTRIBUTING.md) explains why and lists the checks that apply if we agree on a pull request.
+Open an [issue](https://github.com/RealWhyKnot/Handoff/issues/new) before sending a PR. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
