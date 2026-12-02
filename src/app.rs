@@ -44,9 +44,10 @@ pub fn usage_text() -> String {
         "  --log-dir DIR              where to write the support log",
         "",
         "Env:",
-        "  HANDOFF_RELAY      override the default relay URL (https://handoff.whyknot.dev)",
-        "  HANDOFF_LOG_DIR    override the support log directory",
-        "  HANDOFF_CONFIG     override the config file path",
+        "  HANDOFF_RELAY            override the default relay URL (https://handoff.whyknot.dev)",
+        "  HANDOFF_LOG_DIR          override the support log directory",
+        "  HANDOFF_CONFIG           override the config file path",
+        "  HANDOFF_NO_UPDATE_CHECK  set to 1 to skip the startup update check",
         "",
     ]
     .join("\n")
@@ -169,6 +170,7 @@ mod tests {
         ] {
             assert!(text.contains(&format!("  {sub}")), "{sub}");
         }
-        assert!(text.ends_with("HANDOFF_CONFIG     override the config file path\n"));
+        assert!(text.contains("HANDOFF_NO_UPDATE_CHECK"));
+        assert!(text.ends_with("set to 1 to skip the startup update check\n"));
     }
 }

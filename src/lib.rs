@@ -7,6 +7,7 @@ mod consent_ledger;
 mod consent_policy;
 mod consent_prompt;
 pub mod console;
+pub mod dialog_owner;
 pub mod dispatch;
 pub mod picotool;
 pub mod relay;
@@ -15,6 +16,9 @@ mod relay_conn;
 mod relay_proto;
 pub mod stayawake;
 pub mod supportlog;
+pub mod update_dialog;
+pub mod update_prompt;
+pub mod update_state;
 pub mod util;
 pub mod zwire;
 

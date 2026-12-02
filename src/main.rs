@@ -6,6 +6,7 @@ use handoff::{supportlog, util};
 
 fn main() {
     util::install_crypto_provider();
+    handoff::cmd::update::sweep_stale_update();
 
     let args: Vec<String> = std::env::args_os()
         .skip(1)

@@ -1,10 +1,26 @@
 use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::thread::JoinHandle;
 
+use tokio_util::sync::CancellationToken;
+
+use super::flags::{Options, SHARED, parse_options};
 use super::new::new;
 use super::pause::{pause_if_own_console, stdin_is_terminal};
 use super::tunnel::tunnel;
-use super::update::update;
+use super::update::{manual_download_url, original_cli_args, update_with_status};
 use super::version::print_version;
+use crate::update_dialog::RestartImpact;
+use crate::update_prompt::{
+    OutputMode, PromptOutcome, StartupConfig, already_prompted_this_run, check_and_prompt,
+    install_and_relaunch, should_skip_startup_check, stage_update,
+};
+use crate::util;
+
+const MENU_ACTIVE: u8 = 0;
+const MENU_LEAVING: u8 = 1;
+const MENU_UPDATING: u8 = 2;
 
 #[must_use]
 pub fn menu(args: &[String]) -> i32 {
@@ -13,42 +29,221 @@ pub fn menu(args: &[String]) -> i32 {
         return 2;
     }
 
+    let (shared_args, opts) = resolve_menu_options(args);
+    let closing = CancellationToken::new();
+    let menu_state = Arc::new(AtomicU8::new(MENU_ACTIVE));
+    let mut update_thread = spawn_startup_check(&opts, &closing, &menu_state);
+
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     loop {
         print_menu();
         let choice = match read_choice(&mut reader) {
-            Ok(Some(c)) => c,
-            Ok(None) => return 0,
+            Ok(Some(choice)) => choice,
+            Ok(None) => {
+                leave_menu(&menu_state, &closing, &mut update_thread);
+                return 0;
+            }
             Err(err) => {
                 crate::errln!("could not read input: {err}");
+                leave_menu(&menu_state, &closing, &mut update_thread);
                 return 0;
             }
         };
         match choice.as_str() {
             "1" | "h" | "host" => {
                 drop(reader);
+                leave_menu(&menu_state, &closing, &mut update_thread);
                 return new(args);
             }
             "2" | "t" | "tunnel" | "connect" => {
+                leave_menu(&menu_state, &closing, &mut update_thread);
                 return run_tunnel_prompt(&mut reader, args);
             }
             "3" | "u" | "update" => {
                 drop(reader);
-                let code = update(&[]);
-                pause_if_own_console();
-                return code;
+                leave_menu(&menu_state, &closing, &mut update_thread);
+                let mut update_args = shared_args;
+                update_args.push("--relaunch".to_string());
+                let run = update_with_status(&update_args);
+                if !run.relaunched {
+                    pause_if_own_console();
+                }
+                return run.code;
             }
             "4" | "v" | "version" => {
                 drop(reader);
-                let code = print_version(&[], crate::VERSION);
+                leave_menu(&menu_state, &closing, &mut update_thread);
+                let code = print_version(&shared_args, crate::VERSION);
                 pause_if_own_console();
                 return code;
             }
-            "5" | "q" | "quit" | "exit" => return 0,
+            "5" | "q" | "quit" | "exit" => {
+                leave_menu(&menu_state, &closing, &mut update_thread);
+                return 0;
+            }
             "" => {}
             _ => crate::outln!("not a valid choice; type a number from 1 to 5."),
         }
+    }
+}
+
+fn extract_shared_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if !arg.starts_with('-') || arg == "-" || arg == "--" {
+            index += 1;
+            continue;
+        }
+        let trimmed = arg.trim_start_matches('-');
+        let name = trimmed.split_once('=').map_or(trimmed, |(key, _)| key);
+        if let Some(def) = SHARED.iter().find(|item| item.name == name) {
+            out.push(arg.clone());
+            if def.kind != super::flags::Kind::Bool
+                && !trimmed.contains('=')
+                && index + 1 < args.len()
+            {
+                index += 1;
+                out.push(args[index].clone());
+            }
+        }
+        index += 1;
+    }
+    out
+}
+
+fn resolve_menu_options(args: &[String]) -> (Vec<String>, Options) {
+    let shared_args = extract_shared_args(args);
+    if let Ok((opts, _)) = parse_options("menu", &shared_args, &[]) {
+        return (shared_args, opts);
+    }
+    let mut fallback = Options::default();
+    let _ = fallback.resolve(&util::env_var);
+    (Vec::new(), fallback)
+}
+
+fn spawn_startup_check(
+    opts: &Options,
+    closing: &CancellationToken,
+    menu_state: &Arc<AtomicU8>,
+) -> Option<JoinHandle<()>> {
+    if already_prompted_this_run()
+        || should_skip_startup_check(crate::VERSION, opts.json, &util::env_var)
+    {
+        return None;
+    }
+    let relay = opts.relay.clone();
+    let config_path = opts.config.clone();
+    let json = opts.json;
+    let closing = closing.clone();
+    let menu_state = Arc::clone(menu_state);
+    std::thread::Builder::new()
+        .name("startup-update-check".to_string())
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(run_menu_update_check(
+                relay,
+                config_path,
+                json,
+                closing,
+                menu_state,
+            ));
+        })
+        .ok()
+}
+
+async fn run_menu_update_check(
+    relay: String,
+    config_path: String,
+    json: bool,
+    closing: CancellationToken,
+    menu_state: Arc<AtomicU8>,
+) {
+    let config = StartupConfig::for_session(
+        relay.clone(),
+        &config_path,
+        json,
+        RestartImpact::Idle,
+        closing.clone(),
+        OutputMode::Plain,
+    );
+    let PromptOutcome::UpdateNow(manifest) = check_and_prompt(config).await else {
+        return;
+    };
+    if menu_state
+        .compare_exchange(
+            MENU_ACTIVE,
+            MENU_UPDATING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let exe_path = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(err) => {
+            let manual = manual_download_url(&relay);
+            crate::errln!(
+                "Update failed: couldn't resolve current executable: {err}. \
+                 Download manually from {manual}"
+            );
+            menu_state.store(MENU_ACTIVE, Ordering::Release);
+            return;
+        }
+    };
+    let Ok(staged) = stage_update(&relay, &manifest, &exe_path, &closing, OutputMode::Plain).await
+    else {
+        menu_state.store(MENU_ACTIVE, Ordering::Release);
+        return;
+    };
+    let _ = std::io::stdout().flush();
+    let args = original_cli_args();
+    if install_and_relaunch(&staged, &relay, &args, OutputMode::Plain).is_err() {
+        menu_state.store(MENU_ACTIVE, Ordering::Release);
+        return;
+    }
+    std::process::exit(0);
+}
+
+fn leave_menu(
+    menu_state: &AtomicU8,
+    closing: &CancellationToken,
+    update_thread: &mut Option<JoinHandle<()>>,
+) {
+    if menu_state
+        .compare_exchange(
+            MENU_ACTIVE,
+            MENU_LEAVING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        closing.cancel();
+        if let Some(handle) = update_thread.take() {
+            let _ = handle.join();
+        }
+        return;
+    }
+    if menu_state.load(Ordering::Acquire) == MENU_UPDATING
+        && let Some(handle) = update_thread.take()
+    {
+        crate::outln!("Finishing the update...");
+        let _ = std::io::stdout().flush();
+        let _ = handle.join();
+    }
+    closing.cancel();
+    if let Some(handle) = update_thread.take() {
+        let _ = handle.join();
     }
 }
 
@@ -166,5 +361,40 @@ mod tests {
     fn blank_token_aborts_the_tunnel_prompt() {
         let mut input = Cursor::new(b"\n".to_vec());
         assert_eq!(run_tunnel_prompt(&mut input, &[]), 0);
+    }
+
+    #[test]
+    fn menu_shared_args_preserve_relay_and_skip_new_only_flags() {
+        let args: Vec<String> = [
+            "--consent",
+            "deny",
+            "--relay",
+            "https://relay.example",
+            "--no-keep-awake",
+            "--json",
+        ]
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect();
+        let (shared, opts) = resolve_menu_options(&args);
+        assert_eq!(shared, vec!["--relay", "https://relay.example", "--json"]);
+        assert_eq!(opts.relay, "https://relay.example");
+        assert!(opts.json);
+    }
+
+    #[test]
+    fn leave_menu_cancels_token_and_joins_background_thread() {
+        let closing = CancellationToken::new();
+        let menu_state = AtomicU8::new(MENU_ACTIVE);
+        let child_token = closing.clone();
+        let mut handle = Some(std::thread::spawn(move || {
+            while !child_token.is_cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }));
+        leave_menu(&menu_state, &closing, &mut handle);
+        assert!(closing.is_cancelled());
+        assert_eq!(menu_state.load(Ordering::Acquire), MENU_LEAVING);
+        assert!(handle.is_none());
     }
 }

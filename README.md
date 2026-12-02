@@ -43,7 +43,7 @@ Press Ctrl+C or `q` in the Handoff console to end the session.
 
 Needs 64-bit Windows 10 or 11.
 
-To update, run `handoff update`. It downloads the new release next to the running exe and checks it against the SHA-256 published with the release. `handoff update --check` only tells you whether there is one.
+To update, run `handoff update`. It downloads the new release next to the running exe and checks it against the SHA-256 published with the release. `handoff update --check` only tells you whether there is one. The menu and `handoff new` also check for updates when they start; set `HANDOFF_NO_UPDATE_CHECK=1` to turn that off.
 
 To uninstall, delete `handoff.exe`. To remove everything it wrote, also delete `%APPDATA%\whyknot\handoff\` (config), `%LOCALAPPDATA%\whyknot\handoff\` (logs) and `%PROGRAMDATA%\whyknot\handoff\` (audit trail).
 

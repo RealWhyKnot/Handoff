@@ -1,10 +1,10 @@
-use super::new_reconnect::reconnect_bridge;
 use std::io::IsTerminal;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::FutureExt;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::flags::{Def, FlagError, Options, Verbosity, parse_options};
@@ -12,13 +12,21 @@ use super::host::{self, Board, tag};
 use super::keys::{ENDING, start_keyboard_control};
 pub use super::new_jobs::Jobs;
 pub use super::new_reconnect::ReconnectBackoff;
+use super::new_reconnect::reconnect_bridge;
 pub use super::new_reconnect::sleep_cancel;
 use super::summary::describe_args;
+use super::update::{manual_download_url, original_cli_args};
 use crate::audit::Logger;
 use crate::consent::{self};
 use crate::console::{self, Tone, paint, plain_error};
 use crate::dispatch::Router;
 use crate::relay::{self, Bridge, RecvError};
+use crate::update_dialog::RestartImpact;
+use crate::update_prompt::{
+    OutputMode, PromptOutcome, StagedUpdate, StartupConfig, already_prompted_this_run,
+    check_and_prompt, install_and_relaunch, should_skip_startup_check, stage_update,
+};
+use crate::update_state::normalize_version;
 use crate::{VERSION, capabilities, stayawake, supportlog, util};
 
 const NEW_FLAGS: [Def; 2] = [
@@ -218,18 +226,114 @@ pub(super) async fn session(opts: Options, mode: SessionMode) -> i32 {
     }
     start_keyboard_control(root.clone(), log.clone(), Arc::clone(&board));
 
+    let Some((bridge, router)) =
+        connect_and_hello(&relay_base, &sid, &mint.write_token, &opts, &root, &board).await
+    else {
+        return 1;
+    };
+
+    let staged_update: Arc<Mutex<Option<StagedUpdate>>> = Arc::new(Mutex::new(None));
+    let update_handle = spawn_session_update_check(&opts, &root, &staged_update);
+
+    let jobs = Jobs::new(
+        root.clone(),
+        sid.clone(),
+        router,
+        bridge.clone(),
+        log.clone(),
+        Arc::clone(&board),
+    );
+
+    let mut backoff = ReconnectBackoff::new();
+    while recv_iteration(&root, &sid, &bridge, &mut backoff, &jobs).await {}
+
+    stop_jobs(&jobs).await;
+    root.cancel();
+    bridge.close().await;
+    consent::set_observer(None);
+    finish_session_shutdown(
+        log.as_deref(),
+        update_handle,
+        &staged_update,
+        &relay_base,
+        &board,
+    )
+    .await
+}
+
+async fn finish_session_shutdown(
+    log: Option<&Logger>,
+    update_handle: Option<JoinHandle<()>>,
+    staged_update: &Arc<Mutex<Option<StagedUpdate>>>,
+    relay_base: &str,
+    board: &Board,
+) -> i32 {
+    finish_session_shutdown_with(
+        log,
+        update_handle,
+        staged_update,
+        relay_base,
+        board,
+        |staged, relay, args| install_and_relaunch(staged, relay, args, OutputMode::Console),
+    )
+    .await
+}
+
+async fn finish_session_shutdown_with<Install>(
+    log: Option<&Logger>,
+    update_handle: Option<JoinHandle<()>>,
+    staged_update: &Arc<Mutex<Option<StagedUpdate>>>,
+    relay_base: &str,
+    board: &Board,
+    install: Install,
+) -> i32
+where
+    Install: FnOnce(&StagedUpdate, &str, &[std::ffi::OsString]) -> Result<(), String>,
+{
+    if let Some(log) = log {
+        log.close();
+    }
+    if let Some(handle) = update_handle {
+        let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+    }
+    let staged = staged_update.lock().ok().and_then(|mut guard| guard.take());
+    let mut exit_code = 0;
+    if let Some(staged) = staged {
+        let args = original_cli_args();
+        if install(&staged, relay_base, &args).is_ok() {
+            return 0;
+        }
+        exit_code = 1;
+    }
+    console::line(&paint(Tone::Bold, ENDED));
+    console::line(&host::exit_summary(board.stats(), board.elapsed()));
+    exit_code
+}
+
+async fn connect_and_hello(
+    relay_base: &str,
+    sid: &str,
+    write_token: &str,
+    opts: &Options,
+    root: &CancellationToken,
+    board: &Arc<Board>,
+) -> Option<(Bridge, Arc<Router>)> {
     let dial_cancel = root.child_token();
     let dialed = tokio::time::timeout(
         DIAL_TIMEOUT,
-        Bridge::dial(&relay_base, &mint.write_token, &dial_cancel),
+        Bridge::dial(relay_base, write_token, &dial_cancel),
     )
     .await;
     let bridge = match dialed {
-        Ok(Ok(b)) => b,
-        Ok(Err(err)) => return dial_failed(&sid, &err),
+        Ok(Ok(connected)) => connected,
+        Ok(Err(err)) => {
+            dial_failed(sid, &err);
+            return None;
+        }
         Err(_) => {
             dial_cancel.cancel();
-            return dial_failed(&sid, "it took too long to answer");
+            dial_failed(sid, "it took too long to answer");
+            return None;
         }
     };
     tracing::info!("bridge connected sid={sid}");
@@ -253,7 +357,7 @@ pub(super) async fn session(opts: Options, mode: SessionMode) -> i32 {
         ));
         consent::set_observer(None);
         bridge.close().await;
-        return 1;
+        return None;
     }
     tracing::info!("hello sent sid={sid} hostname={hostname}");
     bridge.start_heartbeat(root.clone());
@@ -261,29 +365,81 @@ pub(super) async fn session(opts: Options, mode: SessionMode) -> i32 {
     if opts.verbosity == Verbosity::Verbose {
         console::line(&format!("{} commands are available.", kinds.len()));
     }
+    Some((bridge, router))
+}
 
-    let jobs = Jobs::new(
-        root.clone(),
-        sid.clone(),
-        router,
-        bridge.clone(),
-        log.clone(),
-        Arc::clone(&board),
-    );
-
-    let mut backoff = ReconnectBackoff::new();
-    while recv_iteration(&root, &sid, &bridge, &mut backoff, &jobs).await {}
-
-    stop_jobs(&jobs).await;
-    root.cancel();
-    bridge.close().await;
-    consent::set_observer(None);
-    if let Some(log) = &log {
-        log.close();
+fn store_staged_update(
+    root: &CancellationToken,
+    slot: &Mutex<Option<StagedUpdate>>,
+    staged: StagedUpdate,
+) -> bool {
+    if root.is_cancelled() {
+        let _ = std::fs::remove_file(&staged.staged_path);
+        return false;
     }
-    console::line(&paint(Tone::Bold, ENDED));
-    console::line(&host::exit_summary(board.stats(), board.elapsed()));
-    0
+    let Ok(mut guard) = slot.lock() else {
+        let _ = std::fs::remove_file(&staged.staged_path);
+        return false;
+    };
+    if root.is_cancelled() {
+        let _ = std::fs::remove_file(&staged.staged_path);
+        return false;
+    }
+    *guard = Some(staged);
+    true
+}
+
+fn spawn_session_update_check(
+    opts: &Options,
+    root: &CancellationToken,
+    staged_update: &Arc<Mutex<Option<StagedUpdate>>>,
+) -> Option<JoinHandle<()>> {
+    if already_prompted_this_run() || should_skip_startup_check(VERSION, opts.json, &util::env_var)
+    {
+        return None;
+    }
+    let relay = opts.relay.clone();
+    let config_path = opts.config.clone();
+    let json = opts.json;
+    let root = root.clone();
+    let staged_update = Arc::clone(staged_update);
+    Some(tokio::spawn(async move {
+        let config = StartupConfig::for_session(
+            relay.clone(),
+            &config_path,
+            json,
+            RestartImpact::ActiveSession,
+            root.clone(),
+            OutputMode::Console,
+        );
+        let PromptOutcome::UpdateNow(manifest) = check_and_prompt(config).await else {
+            return;
+        };
+        let exe_path = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                let manual = manual_download_url(&relay);
+                console::eline(&format!(
+                    "Update failed: couldn't resolve current executable: {err}. \
+                     Download manually from {manual}"
+                ));
+                return;
+            }
+        };
+        let Ok(staged) =
+            stage_update(&relay, &manifest, &exe_path, &root, OutputMode::Console).await
+        else {
+            return;
+        };
+        if !store_staged_update(&root, &staged_update, staged) {
+            return;
+        }
+        let version = normalize_version(&manifest.version).to_owned();
+        console::line(&format!(
+            "Update {version} ready. Ending this session to install and restart..."
+        ));
+        root.cancel();
+    }))
 }
 
 fn mint_failed(relay_base: &str, err: &str) -> i32 {
@@ -557,5 +713,52 @@ mod tests {
         assert_eq!(jobs.active_count(), 0);
         session.cancel();
         assert!(!stepping.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn finish_session_shutdown_returns_one_when_relaunch_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("handoff.exe");
+        let staged_path = dir.path().join("handoff.exe.new");
+        let staged = Arc::new(Mutex::new(Some(StagedUpdate {
+            exe_path: exe,
+            staged_path,
+            version: "2026.8.19.0".to_owned(),
+        })));
+        let board = Board::new("http://x/v/n1_a", false);
+        let code = finish_session_shutdown_with(
+            None,
+            None,
+            &staged,
+            "https://handoff.whyknot.dev",
+            &board,
+            |_, _, _| Err("spawn failed".to_owned()),
+        )
+        .await;
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn store_staged_update_cleans_up_and_skips_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("handoff.exe");
+        let staged_path = dir.path().join("handoff.exe.new");
+        std::fs::write(&staged_path, b"new-bin").unwrap();
+
+        let root = CancellationToken::new();
+        root.cancel();
+        let slot = Mutex::new(None);
+        let stored = store_staged_update(
+            &root,
+            &slot,
+            StagedUpdate {
+                exe_path: exe,
+                staged_path: staged_path.clone(),
+                version: "2026.8.19.0".to_owned(),
+            },
+        );
+        assert!(!stored);
+        assert!(!staged_path.exists());
+        assert!(slot.lock().unwrap().is_none());
     }
 }
