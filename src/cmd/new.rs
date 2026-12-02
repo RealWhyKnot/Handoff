@@ -48,14 +48,20 @@ const SHUTDOWN_DRAIN: Duration = Duration::from_secs(2);
 pub(super) const STILL_TRYING_AFTER: usize = 3;
 
 pub const ENDED: &str = "Session ended. The helper can't reach this computer any more.";
-pub const LOST: &str = "The connection to the Handoff server dropped. Handoff is reconnecting, so you don't need to do anything yet.";
-pub const STILL_TRYING: &str = "Still trying to reconnect. Check that this computer is online. The helper's link will work again once Handoff is back.";
+pub const LOST: &str = concat!(
+    "The connection to the Handoff server dropped. ",
+    "Handoff is reconnecting, so you don't need to do anything yet."
+);
+pub const STILL_TRYING: &str = concat!(
+    "Still trying to reconnect. Check that this computer is online. ",
+    "The helper's link will work again once Handoff is back."
+);
 pub const RECONNECTED: &str = "Reconnected. The helper can carry on with the same link.";
 
 #[must_use]
 pub fn new(args: &[String]) -> i32 {
     let (opts, parsed) = match parse_options("new", args, &NEW_FLAGS) {
-        Ok(v) => v,
+        Ok(parsed_args) => parsed_args,
         Err(FlagError::Help) => return 2,
         Err(err) => {
             crate::errln!("{err}");
@@ -142,7 +148,7 @@ fn print_welcome(board: &Board, welcome: Welcome) {
 
 fn open_audit_log(dir: &str) -> Option<Arc<Logger>> {
     match Logger::new_in_dir(dir) {
-        Ok(l) => Some(Arc::new(l)),
+        Ok(logger) => Some(Arc::new(logger)),
         Err(err) => {
             tracing::info!("audit log unavailable: {err}");
             console::eline(&format!(
@@ -155,7 +161,7 @@ fn open_audit_log(dir: &str) -> Option<Arc<Logger>> {
 }
 
 fn print_paths(relay_base: &str, log: Option<&Logger>) {
-    let log_path = supportlog::path().map_or_default(|p| p.display().to_string());
+    let log_path = supportlog::path().map_or_default(|path| path.display().to_string());
     crate::outln!("Server:          {relay_base}");
     crate::outln!("Support log:     {log_path}");
     if let Some(log) = log {
@@ -196,7 +202,7 @@ pub(super) async fn session(opts: Options, mode: SessionMode) -> i32 {
     let log = open_audit_log(&opts.audit_dir);
 
     let mint = match tokio::time::timeout(MINT_TIMEOUT, relay::mint(&relay_base)).await {
-        Ok(Ok(m)) => m,
+        Ok(Ok(minted)) => minted,
         Ok(Err(err)) => return mint_failed(&relay_base, &err),
         Err(_) => return mint_failed(&relay_base, "it took too long to answer"),
     };
@@ -412,7 +418,7 @@ fn spawn_session_update_check(
             root.clone(),
             OutputMode::Console,
         );
-        let PromptOutcome::UpdateNow(manifest) = check_and_prompt(config).await else {
+        let PromptOutcome::UpdateNow(notice) = check_and_prompt(config).await else {
             return;
         };
         let exe_path = match std::env::current_exe() {
@@ -426,15 +432,22 @@ fn spawn_session_update_check(
                 return;
             }
         };
-        let Ok(staged) =
-            stage_update(&relay, &manifest, &exe_path, &root, OutputMode::Console).await
+        let Ok(staged) = stage_update(
+            &relay,
+            &notice.manifest,
+            &exe_path,
+            &root,
+            OutputMode::Console,
+            notice.channel,
+        )
+        .await
         else {
             return;
         };
         if !store_staged_update(&root, &staged_update, staged) {
             return;
         }
-        let version = normalize_version(&manifest.version).to_owned();
+        let version = normalize_version(&notice.manifest.version).to_owned();
         console::line(&format!(
             "Update {version} ready. Ending this session to install and restart..."
         ));
@@ -445,7 +458,11 @@ fn spawn_session_update_check(
 fn mint_failed(relay_base: &str, err: &str) -> i32 {
     tracing::info!("mint failed: {err}");
     console::eline(&format!(
-        "Couldn't start a session. Handoff couldn't reach the server at {relay_base}: {}. Check that this computer is online, then try again.",
+        concat!(
+            "Couldn't start a session. Handoff couldn't reach the server at {}: {}. ",
+            "Check that this computer is online, then try again."
+        ),
+        relay_base,
         plain_error(err)
     ));
     1
@@ -454,18 +471,21 @@ fn mint_failed(relay_base: &str, err: &str) -> i32 {
 fn dial_failed(sid: &str, err: &str) -> i32 {
     tracing::info!("bridge dial failed sid={sid}: {err}");
     console::eline(&format!(
-        "Couldn't connect to the Handoff server: {}. Check that this computer is online, then try again.",
+        concat!(
+            "Couldn't connect to the Handoff server: {}. ",
+            "Check that this computer is online, then try again."
+        ),
         plain_error(err)
     ));
     1
 }
 
 fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        return (*s).to_string();
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
     }
-    if let Some(s) = payload.downcast_ref::<String>() {
-        return s.clone();
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
     }
     "unknown panic".to_string()
 }
@@ -518,7 +538,7 @@ async fn recv_step(
             .extras
             .get("viewers")
             .and_then(serde_json::Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|count| usize::try_from(count).ok())
             .unwrap_or(0);
         tracing::info!("presence sid={sid} viewers={viewers}");
         let generation = jobs.board.see_viewers(viewers);
@@ -535,7 +555,7 @@ async fn recv_step(
         let target = cmd
             .extras
             .get("target_id")
-            .and_then(|v| v.as_str())
+            .and_then(|value| value.as_str())
             .unwrap_or("")
             .to_string();
         if target.is_empty() {
@@ -614,18 +634,18 @@ mod tests {
     fn progress_pieces_split_on_char_boundaries() {
         assert_eq!(split_at_chars("ab\u{e9}cd", 3), vec!["ab", "\u{e9}c", "d"]);
         assert_eq!(split_at_chars("", 3), Vec::<&str>::new());
-        let mut s = "ab\u{e9}".to_string();
-        truncate_at_char(&mut s, 3);
-        assert_eq!(s, "ab");
+        let mut text = "ab\u{e9}".to_string();
+        truncate_at_char(&mut text, 3);
+        assert_eq!(text, "ab");
     }
 
     #[test]
     fn backoff_doubles_to_five_seconds_and_resets() {
-        let mut b = ReconnectBackoff::new();
-        let steps: Vec<u128> = (0..6).map(|_| b.next_delay().as_millis()).collect();
+        let mut backoff = ReconnectBackoff::new();
+        let steps: Vec<u128> = (0..6).map(|_| backoff.next_delay().as_millis()).collect();
         assert_eq!(steps, vec![500, 1000, 2000, 4000, 5000, 5000]);
-        b.reset();
-        assert_eq!(b.next_delay().as_millis(), 500);
+        backoff.reset();
+        assert_eq!(backoff.next_delay().as_millis(), 500);
     }
 
     #[test]

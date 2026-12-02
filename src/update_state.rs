@@ -4,16 +4,304 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cmd::version::{compare_versions, parse_version};
 use crate::util;
 
 const STATE_FILE_NAME: &str = "update-state.json";
 const MAX_STATE_BYTES: u64 = 64 * 1024;
+pub const GITHUB_API_BASE: &str = "https://api.github.com";
+pub const GITHUB_RELEASES_PATH: &str = "/repos/RealWhyKnot/Handoff/releases?per_page=10";
+pub const RELEASES_DOWNLOAD_PREFIX: &str =
+    "https://github.com/RealWhyKnot/Handoff/releases/download/";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 struct UpdateState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     skipped_version: Option<String>,
+    #[serde(default)]
+    include_prereleases: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateChannel {
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    #[must_use]
+    pub const fn from_include_prereleases(include_prereleases: bool) -> Self {
+        if include_prereleases {
+            Self::Beta
+        } else {
+            Self::Stable
+        }
+    }
+
+    #[must_use]
+    pub const fn include_prereleases(self) -> bool {
+        matches!(self, Self::Beta)
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta (pre-releases)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct VersionManifest {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionCheck {
+    UpdateAvailable,
+    UpToDate,
+    NewerLocal,
+    DevBuild,
+    UnreadableRemote,
+}
+
+#[must_use]
+pub fn check_version(current: &str, latest: &str, force: bool) -> VersionCheck {
+    let current_version = parse_version(current);
+    let Some(next) = parse_version(latest) else {
+        return VersionCheck::UnreadableRemote;
+    };
+    let Some(current_version) = current_version else {
+        return if force {
+            VersionCheck::UpdateAvailable
+        } else {
+            VersionCheck::DevBuild
+        };
+    };
+
+    match compare_versions(&current_version, &next) {
+        0 => VersionCheck::UpToDate,
+        1 => VersionCheck::NewerLocal,
+        _ => VersionCheck::UpdateAvailable,
+    }
+}
+
+#[must_use]
+pub fn should_update(current: &str, latest: &str, force: bool) -> bool {
+    match check_version(current, latest, force) {
+        VersionCheck::UpdateAvailable => true,
+        VersionCheck::UnreadableRemote => {
+            crate::outln!("the update source published an unreadable version; not updating");
+            false
+        }
+        VersionCheck::DevBuild => {
+            crate::outln!("this is a development build; not updating (use --force)");
+            false
+        }
+        VersionCheck::UpToDate => {
+            crate::outln!("up to date");
+            false
+        }
+        VersionCheck::NewerLocal => {
+            crate::outln!("already newer than the published build ({current} > {latest})");
+            false
+        }
+    }
+}
+
+#[must_use]
+pub fn staged_exe_path(exe_path: &Path) -> PathBuf {
+    let mut staged = exe_path.as_os_str().to_owned();
+    staged.push(".new");
+    PathBuf::from(staged)
+}
+
+#[must_use]
+pub fn part_exe_path(exe_path: &Path) -> PathBuf {
+    let mut part = exe_path.as_os_str().to_owned();
+    part.push(format!(".part.{}", std::process::id()));
+    PathBuf::from(part)
+}
+
+#[must_use]
+pub fn manual_download_url(relay: &str) -> String {
+    format!("{relay}/dl/handoff.exe")
+}
+
+#[must_use]
+pub fn is_allowed_download_url(url: &str) -> bool {
+    is_allowed_download_url_with_prefix(url, RELEASES_DOWNLOAD_PREFIX)
+}
+
+#[must_use]
+pub fn is_allowed_download_url_with_prefix(url: &str, prefix: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some((tag, asset)) = rest.split_once('/') else {
+        return false;
+    };
+    if tag.is_empty()
+        || asset.is_empty()
+        || tag == "."
+        || tag == ".."
+        || asset == "."
+        || asset == ".."
+        || asset.contains('/')
+        || rest.contains(['?', '#', '\\'])
+        || rest.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    tag.chars()
+        .any(|character| character.is_ascii_alphanumeric())
+        && tag
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "._+-".contains(character))
+}
+
+pub fn resolve_binary_url(
+    relay: &str,
+    manifest: &VersionManifest,
+    channel: UpdateChannel,
+) -> Result<String, String> {
+    resolve_binary_url_with_prefix(relay, manifest, channel, RELEASES_DOWNLOAD_PREFIX)
+}
+
+pub fn resolve_binary_url_with_prefix(
+    relay: &str,
+    manifest: &VersionManifest,
+    channel: UpdateChannel,
+    download_prefix: &str,
+) -> Result<String, String> {
+    match channel {
+        UpdateChannel::Stable => Ok(manual_download_url(relay)),
+        UpdateChannel::Beta => {
+            let url = manifest.url.trim();
+            if is_allowed_download_url_with_prefix(url, download_prefix) {
+                Ok(url.to_owned())
+            } else {
+                Err(format!("disallowed download URL: {url}"))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct GitHubAsset {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct GitHubRelease {
+    #[serde(default)]
+    pub tag_name: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseManifestSource {
+    ManifestAsset(String),
+    ExecutableAsset(VersionManifest),
+}
+
+#[must_use]
+pub fn parse_sha256_digest(digest: Option<&str>) -> Option<String> {
+    let trimmed = digest?.trim();
+    let prefix = "sha256:";
+    if trimmed.len() < prefix.len() || !trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let sha = trimmed[prefix.len()..].trim();
+    (sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| sha.to_ascii_lowercase())
+}
+
+#[must_use]
+pub fn pick_highest_release(releases: &[GitHubRelease]) -> Option<&GitHubRelease> {
+    let mut best: Option<(crate::cmd::version::ParsedVersion, &GitHubRelease)> = None;
+    for release in releases {
+        if release.draft {
+            continue;
+        }
+        let Some(version) = parse_version(normalize_version(&release.tag_name)) else {
+            continue;
+        };
+        if let Some((best_version, best_release)) = &best {
+            let order = compare_versions(&version, best_version);
+            if order < 0 {
+                continue;
+            }
+            if order == 0 && (release.prerelease || !best_release.prerelease) {
+                continue;
+            }
+        }
+        best = Some((version, release));
+    }
+    best.map(|(_, release)| release)
+}
+
+pub fn select_release_source(
+    release: &GitHubRelease,
+    download_prefix: &str,
+) -> Result<ReleaseManifestSource, String> {
+    if let Some(asset) = release
+        .assets
+        .iter()
+        .find(|item| item.name.eq_ignore_ascii_case("handoff-version.json"))
+    {
+        let url = asset.browser_download_url.trim();
+        if !is_allowed_download_url_with_prefix(url, download_prefix) {
+            return Err(format!("disallowed release manifest URL: {url}"));
+        }
+        return Ok(ReleaseManifestSource::ManifestAsset(url.to_owned()));
+    }
+    let Some(executable) = release
+        .assets
+        .iter()
+        .find(|item| item.name.eq_ignore_ascii_case("handoff.exe"))
+    else {
+        return Err(format!(
+            "release {} has no handoff-version.json or handoff.exe asset",
+            release.tag_name
+        ));
+    };
+    let url = executable.browser_download_url.trim();
+    if !is_allowed_download_url_with_prefix(url, download_prefix) {
+        return Err(format!("disallowed release asset URL: {url}"));
+    }
+    let version = normalize_version(&release.tag_name).to_owned();
+    if version.is_empty() {
+        return Err("selected release has empty tag_name".to_owned());
+    }
+    Ok(ReleaseManifestSource::ExecutableAsset(VersionManifest {
+        version,
+        sha256: parse_sha256_digest(executable.digest.as_deref()).unwrap_or_default(),
+        notes: release.body.clone().unwrap_or_default(),
+        url: url.to_owned(),
+    }))
 }
 
 #[must_use]
@@ -23,9 +311,9 @@ pub fn normalize_version(tag: &str) -> &str {
 
 #[must_use]
 pub fn same_version(left: &str, right: &str) -> bool {
-    let left_norm = normalize_version(left);
-    let right_norm = normalize_version(right);
-    !left_norm.is_empty() && left_norm.eq_ignore_ascii_case(right_norm)
+    let left_normalized = normalize_version(left);
+    let right_normalized = normalize_version(right);
+    !left_normalized.is_empty() && left_normalized.eq_ignore_ascii_case(right_normalized)
 }
 
 fn sibling_state_path(config_path: &Path) -> PathBuf {
@@ -110,6 +398,17 @@ impl UpdateStateStore {
             return Ok(());
         }
         self.set_skipped_version(None)
+    }
+
+    #[must_use]
+    pub fn include_prereleases(&self) -> bool {
+        self.load().include_prereleases
+    }
+
+    pub fn set_include_prereleases(&self, include_prereleases: bool) -> io::Result<()> {
+        let mut state = self.load();
+        state.include_prereleases = include_prereleases;
+        self.save(&state)
     }
 
     fn load(&self) -> UpdateState {
@@ -212,8 +511,11 @@ mod tests {
 
     #[test]
     fn store_round_trips_and_clears_atomically() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("update-state.json");
+        let temp_directory = tempfile::tempdir().unwrap();
+        let path = temp_directory
+            .path()
+            .join("nested")
+            .join("update-state.json");
         let store = UpdateStateStore::at(path.clone());
 
         assert_eq!(store.skipped_version(), None);
@@ -225,7 +527,8 @@ mod tests {
         assert!(store.is_skipped("V2026.8.19.0"));
         assert!(!store.is_skipped("2026.8.20.0"));
         assert!(
-            !dir.path()
+            !temp_directory
+                .path()
                 .join("nested")
                 .join("update-state.json.new")
                 .exists()
@@ -237,13 +540,179 @@ mod tests {
 
     #[test]
     fn store_handles_malformed_or_oversized_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("update-state.json");
+        let temp_directory = tempfile::tempdir().unwrap();
+        let path = temp_directory.path().join("update-state.json");
         fs::write(&path, b"{not valid json").unwrap();
         let store = UpdateStateStore::at(path.clone());
         assert_eq!(store.skipped_version(), None);
 
         fs::write(&path, vec![b' '; 70 * 1024]).unwrap();
         assert_eq!(store.skipped_version(), None);
+    }
+
+    #[test]
+    fn store_preserves_skipped_version_and_channel_and_reads_legacy_json() {
+        let temp_directory = tempfile::tempdir().unwrap();
+        let path = temp_directory.path().join("update-state.json");
+        fs::write(&path, br#"{"skipped_version":"2026.8.19.0"}"#).unwrap();
+
+        let store = UpdateStateStore::at(path);
+        assert!(!store.include_prereleases());
+        assert_eq!(store.skipped_version().as_deref(), Some("2026.8.19.0"));
+
+        store.set_include_prereleases(true).unwrap();
+        assert!(store.include_prereleases());
+        assert_eq!(store.skipped_version().as_deref(), Some("2026.8.19.0"));
+
+        store.set_skipped_version(Some("2026.12.2.0-ABCD")).unwrap();
+        assert!(store.include_prereleases());
+        assert_eq!(store.skipped_version().as_deref(), Some("2026.12.2.0-ABCD"));
+
+        store.clear_skipped_version().unwrap();
+        assert!(store.include_prereleases());
+        assert_eq!(store.skipped_version(), None);
+
+        store.set_include_prereleases(false).unwrap();
+        assert!(!store.include_prereleases());
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReleaseKind {
+        Stable,
+        Prerelease,
+        Draft,
+    }
+
+    fn release(
+        tag_name: &str,
+        kind: ReleaseKind,
+        body: Option<&str>,
+        assets: Vec<GitHubAsset>,
+    ) -> GitHubRelease {
+        GitHubRelease {
+            tag_name: tag_name.to_owned(),
+            draft: matches!(kind, ReleaseKind::Draft),
+            prerelease: matches!(kind, ReleaseKind::Prerelease | ReleaseKind::Draft),
+            body: body.map(str::to_owned),
+            assets,
+        }
+    }
+
+    fn asset(name: &str, url: &str, digest: Option<&str>) -> GitHubAsset {
+        GitHubAsset {
+            name: name.to_owned(),
+            browser_download_url: url.to_owned(),
+            digest: digest.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn pick_highest_release_orders_versions_prefers_stable_and_skips_drafts() {
+        let releases = vec![
+            release("latest", ReleaseKind::Stable, None, vec![]),
+            release("v2026.12.5.0-ABCD", ReleaseKind::Draft, None, vec![]),
+            release("v2026.12.2.0-ABCD", ReleaseKind::Prerelease, None, vec![]),
+            release("v2026.12.2.0", ReleaseKind::Stable, None, vec![]),
+        ];
+        assert_eq!(
+            pick_highest_release(&releases).map(|item| item.tag_name.as_str()),
+            Some("v2026.12.2.0")
+        );
+
+        let with_newer_beta = vec![
+            release("v2026.12.2.0", ReleaseKind::Stable, None, vec![]),
+            release("v2026.12.3.0-BEEF", ReleaseKind::Prerelease, None, vec![]),
+            release("v2026.12.3.0-ABCD", ReleaseKind::Prerelease, None, vec![]),
+        ];
+        assert_eq!(
+            pick_highest_release(&with_newer_beta).map(|item| item.tag_name.as_str()),
+            Some("v2026.12.3.0-BEEF")
+        );
+    }
+
+    #[test]
+    fn select_release_source_prefers_manifest_else_exe_digest_and_rejects_bad_urls() {
+        let tag = "v2026.12.2.0-ABCD";
+        let manifest_url = format!("{RELEASES_DOWNLOAD_PREFIX}{tag}/handoff-version.json");
+        let exe_url = format!("{RELEASES_DOWNLOAD_PREFIX}{tag}/handoff.exe");
+        let sha = "a".repeat(64);
+        let with_manifest = release(
+            tag,
+            ReleaseKind::Prerelease,
+            Some("notes"),
+            vec![
+                asset("handoff.exe", &exe_url, Some(&format!("sha256:{sha}"))),
+                asset("handoff-version.json", &manifest_url, None),
+            ],
+        );
+        assert_eq!(
+            select_release_source(&with_manifest, RELEASES_DOWNLOAD_PREFIX),
+            Ok(ReleaseManifestSource::ManifestAsset(manifest_url))
+        );
+
+        let without_manifest = release(
+            tag,
+            ReleaseKind::Prerelease,
+            Some("- Beta change"),
+            vec![asset(
+                "handoff.exe",
+                &exe_url,
+                Some(&format!("sha256:{}", sha.to_uppercase())),
+            )],
+        );
+        assert_eq!(
+            select_release_source(&without_manifest, RELEASES_DOWNLOAD_PREFIX),
+            Ok(ReleaseManifestSource::ExecutableAsset(VersionManifest {
+                version: "2026.12.2.0-ABCD".to_owned(),
+                sha256: sha,
+                notes: "- Beta change".to_owned(),
+                url: exe_url.clone(),
+            }))
+        );
+
+        let evil_manifest = release(
+            tag,
+            ReleaseKind::Prerelease,
+            None,
+            vec![asset(
+                "handoff-version.json",
+                "https://evil.example/handoff-version.json",
+                None,
+            )],
+        );
+        assert!(select_release_source(&evil_manifest, RELEASES_DOWNLOAD_PREFIX).is_err());
+
+        let evil_executable = release(
+            tag,
+            ReleaseKind::Prerelease,
+            None,
+            vec![asset(
+                "handoff.exe",
+                "https://evil.example/handoff.exe",
+                None,
+            )],
+        );
+        assert!(select_release_source(&evil_executable, RELEASES_DOWNLOAD_PREFIX).is_err());
+
+        assert!(is_allowed_download_url(&exe_url));
+        assert!(!is_allowed_download_url("https://evil.example/handoff.exe"));
+        assert!(!is_allowed_download_url(&format!(
+            "{RELEASES_DOWNLOAD_PREFIX}../handoff.exe"
+        )));
+
+        let bad_manifest = VersionManifest {
+            version: "2026.12.2.0-ABCD".to_owned(),
+            sha256: "abc".to_owned(),
+            notes: String::new(),
+            url: "https://evil.example/handoff.exe".to_owned(),
+        };
+        assert!(
+            resolve_binary_url(
+                "https://handoff.whyknot.dev",
+                &bad_manifest,
+                UpdateChannel::Beta
+            )
+            .is_err()
+        );
     }
 }

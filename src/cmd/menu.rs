@@ -174,7 +174,7 @@ async fn run_menu_update_check(
         closing.clone(),
         OutputMode::Plain,
     );
-    let PromptOutcome::UpdateNow(manifest) = check_and_prompt(config).await else {
+    let PromptOutcome::UpdateNow(notice) = check_and_prompt(config).await else {
         return;
     };
     if menu_state
@@ -200,7 +200,15 @@ async fn run_menu_update_check(
             return;
         }
     };
-    let Ok(staged) = stage_update(&relay, &manifest, &exe_path, &closing, OutputMode::Plain).await
+    let Ok(staged) = stage_update(
+        &relay,
+        &notice.manifest,
+        &exe_path,
+        &closing,
+        OutputMode::Plain,
+        notice.channel,
+    )
+    .await
     else {
         menu_state.store(MENU_ACTIVE, Ordering::Release);
         return;
@@ -249,7 +257,15 @@ fn leave_menu(
 
 #[must_use]
 pub fn menu_text() -> &'static str {
-    "\nWhat would you like to do?\n  1) Host a session (let someone help me with this computer)\n  2) Connect to a tunnel (forward a port from someone else's computer)\n  3) Check for updates\n  4) Show version and file locations\n  5) Quit\nChoose [1-5]: "
+    concat!(
+        "\nWhat would you like to do?\n",
+        "  1) Host a session (let someone help me with this computer)\n",
+        "  2) Connect to a tunnel (forward a port from someone else's computer)\n",
+        "  3) Check for updates\n",
+        "  4) Show version and file locations\n",
+        "  5) Quit\n",
+        "Choose [1-5]: "
+    )
 }
 
 fn print_menu() {
@@ -259,8 +275,8 @@ fn print_menu() {
 
 fn read_choice(reader: &mut dyn BufRead) -> std::io::Result<Option<String>> {
     let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 {
+    let len = reader.read_line(&mut line)?;
+    if len == 0 {
         return Ok(None);
     }
     Ok(Some(line.trim().to_lowercase()))
@@ -269,7 +285,7 @@ fn read_choice(reader: &mut dyn BufRead) -> std::io::Result<Option<String>> {
 #[must_use]
 pub fn parse_port_choice(input: &str) -> Option<u16> {
     match input.trim().parse::<i64>() {
-        Ok(p) if p > 0 => u16::try_from(p).ok(),
+        Ok(port) if port > 0 => u16::try_from(port).ok(),
         _ => None,
     }
 }
@@ -303,13 +319,13 @@ fn run_tunnel_prompt(reader: &mut dyn BufRead, base_args: &[String]) -> i32 {
             }
             Ok(_) => {}
         }
-        let v = port_line.trim();
-        if v.is_empty() {
+        let trimmed = port_line.trim();
+        if trimmed.is_empty() {
             break;
         }
-        match parse_port_choice(v) {
-            Some(p) => {
-                port = p;
+        match parse_port_choice(trimmed) {
+            Some(chosen) => {
+                port = chosen;
                 break;
             }
             None => crate::outln!("port must be a whole number between 1 and 65535; try again."),

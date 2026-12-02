@@ -34,7 +34,8 @@ pub fn usage_text() -> String {
         "  connect <url-or-token>     open an operator viewer (browser)",
         "  exec <token> <kind>        run one command against a session, print the result",
         "  tunnel <connect-token>     forward a remote local port to this computer",
-        "  update [--check]           fetch a newer handoff.exe from the relay",
+        "  update [--check]           update handoff.exe from the relay or GitHub Releases",
+        "    --beta | --stable        switch between beta pre-releases and stable updates",
         "  version                    print version and file locations",
         "",
         "Common flags:",
@@ -146,20 +147,21 @@ mod tests {
 
     #[test]
     fn support_log_is_only_for_long_running_subcommands() {
-        let w = |s: &[&str]| {
+        let wants = |items: &[&str]| {
             wants_support_log(
-                &s.iter()
+                &items
+                    .iter()
                     .map(std::string::ToString::to_string)
                     .collect::<Vec<_>>(),
             )
         };
-        assert!(w(&[]));
-        assert!(w(&["new"]));
-        assert!(w(&["tunnel"]));
-        assert!(w(&["menu"]));
-        assert!(!w(&["version"]));
-        assert!(!w(&["exec"]));
-        assert!(!w(&["update"]));
+        assert!(wants(&[]));
+        assert!(wants(&["new"]));
+        assert!(wants(&["tunnel"]));
+        assert!(wants(&["menu"]));
+        assert!(!wants(&["version"]));
+        assert!(!wants(&["exec"]));
+        assert!(!wants(&["update"]));
     }
 
     #[test]
@@ -170,6 +172,8 @@ mod tests {
         ] {
             assert!(text.contains(&format!("  {sub}")), "{sub}");
         }
+        assert!(text.contains("--beta"));
+        assert!(text.contains("--stable"));
         assert!(text.contains("HANDOFF_NO_UPDATE_CHECK"));
         assert!(text.ends_with("set to 1 to skip the startup update check\n"));
     }

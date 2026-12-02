@@ -2,21 +2,31 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use tokio_util::sync::CancellationToken;
 
 use crate::cmd::pause::stdin_is_terminal;
 use crate::cmd::update::{
-    JUST_UPDATED_ENV, NO_UPDATE_CHECK_ENV, VersionCheck, VersionManifest, check_version,
-    fetch_manifest_quick, manual_download_url, part_exe_path, replace_executable, spawn_relaunched,
-    stage_verified_download, staged_exe_path,
+    NO_UPDATE_CHECK_ENV, QUICK_CHECK_TIMEOUT, fetch_channel_manifest_with,
+    stage_verified_download_with_prefix,
 };
 use crate::console;
 use crate::update_dialog::{RestartImpact, UpdateDecision, ask};
-use crate::update_state::{UpdateStateStore, normalize_version};
+use crate::update_state::{
+    GITHUB_API_BASE, RELEASES_DOWNLOAD_PREFIX, UpdateChannel, UpdateStateStore, VersionCheck,
+    VersionManifest, check_version, manual_download_url, normalize_version, part_exe_path,
+    staged_exe_path,
+};
 use crate::util;
+
+pub const JUST_UPDATED_ENV: &str = "HANDOFF_JUST_UPDATED";
+#[cfg(windows)]
+pub const CREATE_NEW_CONSOLE_FLAG: u32 = 0x0000_0010;
+const STALE_STAGE_MAX_AGE: Duration = Duration::from_secs(600);
 
 pub type AskFn = Arc<
     dyn Fn(&VersionManifest, &str, RestartImpact, &CancellationToken) -> UpdateDecision
@@ -185,6 +195,12 @@ impl StartupConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateNotice {
+    pub manifest: VersionManifest,
+    pub channel: UpdateChannel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptOutcome {
     Skipped,
     UpToDate,
@@ -194,7 +210,7 @@ pub enum PromptOutcome {
     Cancelled,
     Later,
     SkipSaved,
-    UpdateNow(VersionManifest),
+    UpdateNow(UpdateNotice),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,14 +221,7 @@ pub struct StagedUpdate {
 }
 
 pub async fn check_and_prompt(config: StartupConfig) -> PromptOutcome {
-    if should_skip_startup_check(&config.current, config.json, &util::env_var) {
-        return PromptOutcome::Skipped;
-    }
-    let manifest_url = format!("{}/dl/handoff-version.json", config.relay);
-    let outcome = check_and_prompt_with(config, || async move {
-        fetch_manifest_quick(&manifest_url).await
-    })
-    .await;
+    let outcome = check_and_prompt_from(config, GITHUB_API_BASE, RELEASES_DOWNLOAD_PREFIX).await;
     match outcome {
         PromptOutcome::SkippedVersionNoticed
         | PromptOutcome::NonInteractiveNoticed
@@ -225,6 +234,24 @@ pub async fn check_and_prompt(config: StartupConfig) -> PromptOutcome {
         | PromptOutcome::Cancelled => {}
     }
     outcome
+}
+
+pub async fn check_and_prompt_from(
+    config: StartupConfig,
+    github_api_base: &str,
+    download_prefix: &str,
+) -> PromptOutcome {
+    if should_skip_startup_check(&config.current, config.json, &util::env_var) {
+        return PromptOutcome::Skipped;
+    }
+    let channel = UpdateChannel::from_include_prereleases(config.store.include_prereleases());
+    let relay = config.relay.clone();
+    let api_base = github_api_base.to_owned();
+    let prefix = download_prefix.to_owned();
+    check_and_prompt_with(config, || async move {
+        fetch_channel_manifest_with(&relay, channel, &api_base, &prefix, QUICK_CHECK_TIMEOUT).await
+    })
+    .await
 }
 
 fn skipped_notice(version: &str) -> String {
@@ -286,6 +313,7 @@ where
     }
 
     ticket.mark_prompting();
+    let channel = UpdateChannel::from_include_prereleases(config.store.include_prereleases());
     let ask_fn = Arc::clone(&config.ask);
     let current = config.current.clone();
     let impact = config.impact;
@@ -329,8 +357,98 @@ where
             }
             PromptOutcome::SkipSaved
         }
-        UpdateDecision::UpdateNow => PromptOutcome::UpdateNow(manifest),
+        UpdateDecision::UpdateNow => PromptOutcome::UpdateNow(UpdateNotice { manifest, channel }),
     }
+}
+
+pub fn replace_executable(exe_path: &Path, staged: &Path) -> Result<(), String> {
+    let mut old = exe_path.as_os_str().to_owned();
+    old.push(".old");
+    let old = PathBuf::from(old);
+    let _ = std::fs::remove_file(&old);
+
+    if let Err(err) = std::fs::rename(exe_path, &old) {
+        return Err(format!("move the current binary aside: {err}"));
+    }
+    if let Err(err) = std::fs::rename(staged, exe_path) {
+        if let Err(restore) = std::fs::rename(&old, exe_path) {
+            return Err(format!(
+                "install failed ({err}) and the original could not be restored from {}: {restore}",
+                old.display()
+            ));
+        }
+        return Err(format!("install the new binary: {err}"));
+    }
+    let _ = std::fs::remove_file(&old);
+    Ok(())
+}
+
+fn is_stale_file(path: &Path, now: SystemTime) -> bool {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age > STALE_STAGE_MAX_AGE)
+}
+
+pub fn sweep_stale_update_for(exe_path: &Path) {
+    let mut old = exe_path.as_os_str().to_owned();
+    old.push(".old");
+    let _ = std::fs::remove_file(old);
+
+    let now = SystemTime::now();
+    let staged = staged_exe_path(exe_path);
+    if is_stale_file(&staged, now) {
+        let _ = std::fs::remove_file(staged);
+    }
+
+    let Some(exe_name) = exe_path.file_name() else {
+        return;
+    };
+    let parent_directory = exe_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut part_prefix = exe_name.to_os_string();
+    part_prefix.push(".part.");
+    if let Ok(entries) = std::fs::read_dir(parent_directory) {
+        for entry in entries.flatten() {
+            let is_part = entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(part_prefix.as_encoded_bytes());
+            if is_part && is_stale_file(&entry.path(), now) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+pub fn sweep_stale_update() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    sweep_stale_update_for(&exe);
+}
+
+#[must_use]
+pub fn relaunch_command(exe_path: &Path, args: &[OsString]) -> Command {
+    let mut command = Command::new(exe_path);
+    command.args(args).env(JUST_UPDATED_ENV, "1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NEW_CONSOLE_FLAG);
+    }
+    command
+}
+
+pub fn spawn_relaunched(exe_path: &Path, args: &[OsString]) -> Result<(), String> {
+    let mut command = relaunch_command(exe_path, args);
+    command
+        .spawn()
+        .map(|_child| ())
+        .map_err(|err| format!("relaunch {}: {err}", exe_path.display()))
 }
 
 pub async fn stage_update(
@@ -339,9 +457,31 @@ pub async fn stage_update(
     exe_path: &Path,
     closing: &CancellationToken,
     output: OutputMode,
+    channel: UpdateChannel,
+) -> Result<StagedUpdate, String> {
+    stage_update_with_prefix(
+        relay,
+        manifest,
+        exe_path,
+        closing,
+        output,
+        channel,
+        RELEASES_DOWNLOAD_PREFIX,
+    )
+    .await
+}
+
+pub async fn stage_update_with_prefix(
+    relay: &str,
+    manifest: &VersionManifest,
+    exe_path: &Path,
+    closing: &CancellationToken,
+    output: OutputMode,
+    channel: UpdateChannel,
+    download_prefix: &str,
 ) -> Result<StagedUpdate, String> {
     stage_update_with(relay, manifest, exe_path, closing, output, || {
-        stage_verified_download(relay, manifest, exe_path)
+        stage_verified_download_with_prefix(relay, manifest, exe_path, channel, download_prefix)
     })
     .await
 }
@@ -661,7 +801,7 @@ mod tests {
 
         let manifest = test_manifest("2026.8.19.0");
         let closing = CancellationToken::new();
-        let res = stage_update_with(
+        let result = stage_update_with(
             "https://handoff.whyknot.dev",
             &manifest,
             &exe,
@@ -670,7 +810,7 @@ mod tests {
             || async { Err("checksum mismatch".to_owned()) },
         )
         .await;
-        assert!(res.is_err());
+        assert!(result.is_err());
         assert!(!part.exists());
         assert!(!staged.exists());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
@@ -791,5 +931,249 @@ mod tests {
                 "Run \"handoff update\" to install it."
             )
         );
+    }
+
+    #[tokio::test]
+    async fn startup_check_reads_include_prereleases_from_store() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let download_prefix = format!("{base}/download/");
+        let sha = "b".repeat(64);
+        let stable_json = serde_json::json!({
+            "version": "2026.9.1.0",
+            "sha256": sha,
+            "notes": "- Stable",
+            "url": format!("{download_prefix}v2026.9.1.0/handoff.exe")
+        })
+        .to_string();
+        let beta_executable = format!("{download_prefix}v2026.9.2.0-ABCD/handoff.exe");
+        let beta_json = serde_json::json!([
+            {
+                "tag_name": "v2026.9.2.0-ABCD",
+                "draft": false,
+                "prerelease": true,
+                "body": "- Beta",
+                "assets": [
+                    {
+                        "name": "handoff.exe",
+                        "browser_download_url": beta_executable,
+                        "digest": format!("sha256:{sha}")
+                    }
+                ]
+            }
+        ])
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buffer = [0u8; 1024];
+                let bytes_read = socket.read(&mut buffer).await.unwrap();
+                let request = String::from_utf8_lossy(&buffer[..bytes_read]);
+                let first = request.lines().next().unwrap_or("");
+                let body = if first.starts_with("GET /dl/handoff-version.json ") {
+                    stable_json.clone()
+                } else if first.starts_with("GET /repos/RealWhyKnot/Handoff/releases?") {
+                    beta_json.clone()
+                } else {
+                    "{}".to_owned()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let temp_directory = tempfile::tempdir().unwrap();
+        let ask_calls = Arc::new(AtomicUsize::new(0));
+        let mut stable_config = test_config(
+            &temp_directory,
+            true,
+            UpdateDecision::UpdateNow,
+            Arc::clone(&ask_calls),
+        );
+        stable_config.relay = base.clone();
+        assert_eq!(
+            check_and_prompt_from(stable_config, &base, &download_prefix).await,
+            PromptOutcome::UpdateNow(UpdateNotice {
+                manifest: VersionManifest {
+                    version: "2026.9.1.0".to_owned(),
+                    sha256: sha.clone(),
+                    notes: "- Stable".to_owned(),
+                    url: format!("{download_prefix}v2026.9.1.0/handoff.exe"),
+                },
+                channel: UpdateChannel::Stable,
+            })
+        );
+
+        let mut beta_config = test_config(
+            &temp_directory,
+            true,
+            UpdateDecision::UpdateNow,
+            Arc::clone(&ask_calls),
+        );
+        beta_config.relay = base.clone();
+        beta_config.store.set_include_prereleases(true).unwrap();
+        assert_eq!(
+            check_and_prompt_from(beta_config, &base, &download_prefix).await,
+            PromptOutcome::UpdateNow(UpdateNotice {
+                manifest: VersionManifest {
+                    version: "2026.9.2.0-ABCD".to_owned(),
+                    sha256: sha,
+                    notes: "- Beta".to_owned(),
+                    url: format!("{download_prefix}v2026.9.2.0-ABCD/handoff.exe"),
+                },
+                channel: UpdateChannel::Beta,
+            })
+        );
+        server.abort();
+    }
+
+    fn spawn_mock_beta_stable_server(
+        listener: tokio::net::TcpListener,
+        releases_json: String,
+        expected_binary: Vec<u8>,
+        relay_download_hits: Arc<AtomicUsize>,
+        asset_download_hits: Arc<AtomicUsize>,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buffer = [0u8; 2048];
+                let bytes_read = socket.read(&mut buffer).await.unwrap();
+                let request = String::from_utf8_lossy(&buffer[..bytes_read]);
+                let first = request.lines().next().unwrap_or("");
+                let (status, content_type, body) =
+                    if first.starts_with("GET /repos/RealWhyKnot/Handoff/releases?") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            releases_json.clone().into_bytes(),
+                        )
+                    } else if first.starts_with("GET /download/v2026.9.5.0/handoff.exe ") {
+                        asset_download_hits.fetch_add(1, Ordering::AcqRel);
+                        (
+                            "200 OK",
+                            "application/octet-stream",
+                            expected_binary.clone(),
+                        )
+                    } else {
+                        if first.starts_with("GET /dl/") {
+                            relay_download_hits.fetch_add(1, Ordering::AcqRel);
+                        }
+                        (
+                            "404 Not Found",
+                            "text/plain",
+                            b"unexpected relay fetch".to_vec(),
+                        )
+                    };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn beta_channel_stages_stable_release_from_manifest_url_not_relay() {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        use tokio::net::TcpListener;
+
+        let expected_binary = b"github-stable-release-binary".to_vec();
+        let sha = Sha256::digest(&expected_binary)
+            .iter()
+            .fold(String::new(), |mut out, byte| {
+                let _ = write!(out, "{byte:02x}");
+                out
+            });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let download_prefix = format!("{base}/download/");
+        let asset_url = format!("{download_prefix}v2026.9.5.0/handoff.exe");
+        let releases_json = serde_json::json!([
+            {
+                "tag_name": "v2026.9.5.0",
+                "draft": false,
+                "prerelease": false,
+                "body": "- Stable release",
+                "assets": [
+                    {
+                        "name": "handoff.exe",
+                        "browser_download_url": asset_url,
+                        "digest": format!("sha256:{sha}")
+                    }
+                ]
+            }
+        ])
+        .to_string();
+
+        let relay_download_hits = Arc::new(AtomicUsize::new(0));
+        let asset_download_hits = Arc::new(AtomicUsize::new(0));
+        let server = spawn_mock_beta_stable_server(
+            listener,
+            releases_json,
+            expected_binary.clone(),
+            Arc::clone(&relay_download_hits),
+            Arc::clone(&asset_download_hits),
+        );
+
+        let temp_directory = tempfile::tempdir().unwrap();
+        let exe_path = temp_directory.path().join("handoff.exe");
+        std::fs::write(&exe_path, b"old-binary").unwrap();
+
+        let ask_calls = Arc::new(AtomicUsize::new(0));
+        let mut beta_config = test_config(
+            &temp_directory,
+            true,
+            UpdateDecision::UpdateNow,
+            Arc::clone(&ask_calls),
+        );
+        beta_config.relay = base.clone();
+        beta_config.store.set_include_prereleases(true).unwrap();
+
+        let PromptOutcome::UpdateNow(notice) =
+            check_and_prompt_from(beta_config, &base, &download_prefix).await
+        else {
+            panic!("expected UpdateNow for stable release on beta channel");
+        };
+        assert_eq!(notice.channel, UpdateChannel::Beta);
+        assert_eq!(notice.manifest.version, "2026.9.5.0");
+        assert_eq!(notice.manifest.url, asset_url);
+
+        let closing = CancellationToken::new();
+        let staged = stage_update_with_prefix(
+            &base,
+            &notice.manifest,
+            &exe_path,
+            &closing,
+            OutputMode::Plain,
+            notice.channel,
+            &download_prefix,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&staged.staged_path).unwrap(), expected_binary);
+        assert_eq!(asset_download_hits.load(Ordering::Acquire), 1);
+        assert_eq!(relay_download_hits.load(Ordering::Acquire), 0);
+        server.abort();
     }
 }

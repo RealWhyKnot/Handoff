@@ -47,7 +47,7 @@ For read-only help, start with `handoff new --consent deny` to automatically tur
 
 ## Updating and uninstalling
 
-Run `handoff update` to download the latest release and verify its SHA-256 (`handoff update --check` checks without installing). Startup update checks can be disabled with `HANDOFF_NO_UPDATE_CHECK=1`.
+Run `handoff update` to download the latest release and verify its SHA-256 (`handoff update --check` checks without installing). Pass `--beta` to follow pre-releases or `--stable` to switch back; Handoff saves the channel choice, including when paired with `--check`. Switching to `--stable` doesn't downgrade an installed beta; it stays put until a newer stable release comes out. Startup update checks can be disabled with `HANDOFF_NO_UPDATE_CHECK=1`.
 
 To uninstall, delete `handoff.exe`. To wipe saved files too, delete:
 - `%APPDATA%\whyknot\handoff\` (config)

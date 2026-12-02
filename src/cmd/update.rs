@@ -2,26 +2,38 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::flags::{Def, FlagError, Options, parse_options};
-use super::version::{compare_versions, parse_version};
 use crate::console::human_duration;
-use crate::update_state::UpdateStateStore;
+#[cfg(windows)]
+pub use crate::update_prompt::CREATE_NEW_CONSOLE_FLAG;
+pub use crate::update_prompt::{
+    JUST_UPDATED_ENV, relaunch_command, replace_executable, spawn_relaunched, sweep_stale_update,
+    sweep_stale_update_for,
+};
+use crate::update_state::{
+    GITHUB_API_BASE, GITHUB_RELEASES_PATH, GitHubRelease, RELEASES_DOWNLOAD_PREFIX,
+    ReleaseManifestSource, UpdateChannel, UpdateStateStore, pick_highest_release,
+    resolve_binary_url, resolve_binary_url_with_prefix, select_release_source, should_update,
+};
+pub use crate::update_state::{
+    VersionCheck, VersionManifest, check_version, manual_download_url, part_exe_path,
+    staged_exe_path,
+};
 use crate::util;
 
-pub const JUST_UPDATED_ENV: &str = "HANDOFF_JUST_UPDATED";
 pub const NO_UPDATE_CHECK_ENV: &str = "HANDOFF_NO_UPDATE_CHECK";
 pub const QUICK_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
-#[cfg(windows)]
-pub const CREATE_NEW_CONSOLE_FLAG: u32 = 0x0000_0010;
 
-const UPDATE_FLAGS: [Def; 5] = [
+const UPDATE_FLAGS: [Def; 7] = [
+    Def::boolean(
+        "beta",
+        "switch update checks to the beta channel (pre-releases)",
+    ),
     Def::boolean("check", "report what is available without downloading").alias_of("check"),
     Def::boolean("c", "report what is available without downloading").alias_of("check"),
     Def::boolean("force", "update even from an unversioned local build"),
@@ -33,28 +45,8 @@ const UPDATE_FLAGS: [Def; 5] = [
         "relaunch",
         "relaunch Handoff in a new window after updating",
     ),
+    Def::boolean("stable", "switch update checks back to the stable channel"),
 ];
-
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
-pub struct VersionManifest {
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
-    pub sha256: String,
-    #[serde(default)]
-    pub notes: String,
-    #[serde(default)]
-    pub url: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VersionCheck {
-    UpdateAvailable,
-    UpToDate,
-    NewerLocal,
-    DevBuild,
-    UnreadableRemote,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpdateRun {
@@ -77,141 +69,6 @@ pub fn get_current_version() -> String {
 }
 
 #[must_use]
-pub fn check_version(current: &str, latest: &str, force: bool) -> VersionCheck {
-    let cur = parse_version(current);
-    let Some(next) = parse_version(latest) else {
-        return VersionCheck::UnreadableRemote;
-    };
-    let Some(cur) = cur else {
-        return if force {
-            VersionCheck::UpdateAvailable
-        } else {
-            VersionCheck::DevBuild
-        };
-    };
-
-    match compare_versions(&cur, &next) {
-        0 => VersionCheck::UpToDate,
-        1 => VersionCheck::NewerLocal,
-        _ => VersionCheck::UpdateAvailable,
-    }
-}
-
-#[must_use]
-pub fn should_update(current: &str, latest: &str, force: bool) -> bool {
-    match check_version(current, latest, force) {
-        VersionCheck::UpdateAvailable => true,
-        VersionCheck::UnreadableRemote => {
-            crate::outln!("the relay published an unreadable version; not updating");
-            false
-        }
-        VersionCheck::DevBuild => {
-            crate::outln!("this is a development build; not updating (use --force)");
-            false
-        }
-        VersionCheck::UpToDate => {
-            crate::outln!("up to date");
-            false
-        }
-        VersionCheck::NewerLocal => {
-            crate::outln!("already newer than the published build ({current} > {latest})");
-            false
-        }
-    }
-}
-
-#[must_use]
-pub fn staged_exe_path(exe_path: &Path) -> PathBuf {
-    let mut staged = exe_path.as_os_str().to_owned();
-    staged.push(".new");
-    PathBuf::from(staged)
-}
-
-#[must_use]
-pub fn part_exe_path(exe_path: &Path) -> PathBuf {
-    let mut part = exe_path.as_os_str().to_owned();
-    part.push(format!(".part.{}", std::process::id()));
-    PathBuf::from(part)
-}
-
-#[must_use]
-pub fn manual_download_url(relay: &str) -> String {
-    format!("{relay}/dl/handoff.exe")
-}
-
-pub fn replace_executable(exe_path: &Path, staged: &Path) -> Result<(), String> {
-    let mut old = exe_path.as_os_str().to_owned();
-    old.push(".old");
-    let old = PathBuf::from(old);
-    let _ = std::fs::remove_file(&old);
-
-    if let Err(err) = std::fs::rename(exe_path, &old) {
-        return Err(format!("move the current binary aside: {err}"));
-    }
-    if let Err(err) = std::fs::rename(staged, exe_path) {
-        if let Err(restore) = std::fs::rename(&old, exe_path) {
-            return Err(format!(
-                "install failed ({err}) and the original could not be restored from {}: {restore}",
-                old.display()
-            ));
-        }
-        return Err(format!("install the new binary: {err}"));
-    }
-    let _ = std::fs::remove_file(&old);
-    Ok(())
-}
-
-const STALE_STAGE_MAX_AGE: Duration = Duration::from_secs(600);
-
-fn is_stale_file(path: &Path, now: SystemTime) -> bool {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
-        .is_some_and(|age| age > STALE_STAGE_MAX_AGE)
-}
-
-pub fn sweep_stale_update_for(exe_path: &Path) {
-    let mut old = exe_path.as_os_str().to_owned();
-    old.push(".old");
-    let _ = std::fs::remove_file(old);
-
-    let now = SystemTime::now();
-    let staged = staged_exe_path(exe_path);
-    if is_stale_file(&staged, now) {
-        let _ = std::fs::remove_file(staged);
-    }
-
-    let Some(exe_name) = exe_path.file_name() else {
-        return;
-    };
-    let dir = exe_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut part_prefix = exe_name.to_os_string();
-    part_prefix.push(".part.");
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let is_part = entry
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(part_prefix.as_encoded_bytes());
-            if is_part && is_stale_file(&entry.path(), now) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-}
-
-pub fn sweep_stale_update() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    sweep_stale_update_for(&exe);
-}
-
-#[must_use]
 pub fn original_cli_args() -> Vec<OsString> {
     std::env::args_os().skip(1).collect()
 }
@@ -219,7 +76,10 @@ pub fn original_cli_args() -> Vec<OsString> {
 fn is_update_only_flag(arg: &str) -> bool {
     let trimmed = arg.trim_start_matches('-');
     let name = trimmed.split_once('=').map_or(trimmed, |(key, _)| key);
-    matches!(name, "relaunch" | "force" | "check" | "c" | "no-replace")
+    matches!(
+        name,
+        "relaunch" | "force" | "check" | "c" | "no-replace" | "beta" | "stable"
+    )
 }
 
 fn takes_shared_value(arg: &str) -> bool {
@@ -267,26 +127,6 @@ pub fn relaunch_args_from(raw: &[OsString]) -> Vec<OsString> {
     out
 }
 
-#[must_use]
-pub fn relaunch_command(exe_path: &Path, args: &[OsString]) -> Command {
-    let mut command = Command::new(exe_path);
-    command.args(args).env(JUST_UPDATED_ENV, "1");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NEW_CONSOLE_FLAG);
-    }
-    command
-}
-
-pub fn spawn_relaunched(exe_path: &Path, args: &[OsString]) -> Result<(), String> {
-    let mut command = relaunch_command(exe_path, args);
-    command
-        .spawn()
-        .map(|_child| ())
-        .map_err(|err| format!("relaunch {}: {err}", exe_path.display()))
-}
-
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_IDLE: Duration = Duration::from_secs(30);
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -300,27 +140,34 @@ fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_IDLE)
+        .user_agent(format!("Handoff/{}", crate::VERSION))
         .build()
         .map_err(|err| format!("build the HTTP client: {err}"))
 }
 
-pub async fn fetch_manifest_with_timeout(
-    url: &str,
-    timeout: Duration,
-) -> Result<VersionManifest, String> {
-    let resp = client()?
-        .get(url)
-        .timeout(timeout)
+async fn fetch_bytes(url: &str, timeout: Duration, github_api: bool) -> Result<Vec<u8>, String> {
+    let mut request = client()?.get(url).timeout(timeout);
+    if github_api {
+        request = request.header("Accept", "application/vnd.github+json");
+    }
+    let resp = request
         .send()
         .await
         .map_err(|err| format!("fetch the update manifest: {err}"))?;
     if resp.status().as_u16() != 200 {
         return Err(format!("manifest fetch: {}", resp.status().as_u16()));
     }
-    let body = resp
-        .bytes()
+    resp.bytes()
         .await
-        .map_err(|err| format!("read the update manifest: {err}"))?;
+        .map(|bytes| bytes.to_vec())
+        .map_err(|err| format!("read the update manifest: {err}"))
+}
+
+pub async fn fetch_manifest_with_timeout(
+    url: &str,
+    timeout: Duration,
+) -> Result<VersionManifest, String> {
+    let body = fetch_bytes(url, timeout, false).await?;
     let manifest: VersionManifest =
         serde_json::from_slice(&body).map_err(|err| format!("parse the update manifest: {err}"))?;
     if manifest.version.is_empty() {
@@ -329,12 +176,50 @@ pub async fn fetch_manifest_with_timeout(
     Ok(manifest)
 }
 
-pub async fn fetch_manifest(url: &str) -> Result<VersionManifest, String> {
-    fetch_manifest_with_timeout(url, MANIFEST_TIMEOUT).await
-}
-
 pub async fn fetch_manifest_quick(url: &str) -> Result<VersionManifest, String> {
     fetch_manifest_with_timeout(url, QUICK_CHECK_TIMEOUT).await
+}
+
+pub async fn fetch_beta_manifest_with_base(
+    api_base: &str,
+    download_prefix: &str,
+    timeout: Duration,
+) -> Result<VersionManifest, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let api_url = format!("{}{GITHUB_RELEASES_PATH}", api_base.trim_end_matches('/'));
+    let body = fetch_bytes(&api_url, timeout, true).await?;
+    let releases: Vec<GitHubRelease> =
+        serde_json::from_slice(&body).map_err(|err| format!("parse GitHub releases: {err}"))?;
+    let selected = pick_highest_release(&releases)
+        .ok_or_else(|| "no matching releases found on GitHub".to_owned())?;
+    match select_release_source(selected, download_prefix)? {
+        ReleaseManifestSource::ManifestAsset(asset_url) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("timed out fetching release manifest".to_owned());
+            }
+            fetch_manifest_with_timeout(&asset_url, remaining).await
+        }
+        ReleaseManifestSource::ExecutableAsset(manifest) => Ok(manifest),
+    }
+}
+
+pub async fn fetch_channel_manifest_with(
+    relay: &str,
+    channel: UpdateChannel,
+    api_base: &str,
+    download_prefix: &str,
+    timeout: Duration,
+) -> Result<VersionManifest, String> {
+    match channel {
+        UpdateChannel::Stable => {
+            let url = format!("{relay}/dl/handoff-version.json");
+            fetch_manifest_with_timeout(&url, timeout).await
+        }
+        UpdateChannel::Beta => {
+            fetch_beta_manifest_with_base(api_base, download_prefix, timeout).await
+        }
+    }
 }
 
 pub async fn download_verified(url: &str, sha256_hex: &str, dst: &Path) -> Result<(), String> {
@@ -360,15 +245,17 @@ pub async fn download_verified(url: &str, sha256_hex: &str, dst: &Path) -> Resul
     save_verified(body, expected, dst, READ_IDLE).await
 }
 
-pub async fn stage_verified_download(
+pub async fn stage_verified_download_with_prefix(
     relay: &str,
     manifest: &VersionManifest,
     exe_path: &Path,
+    channel: UpdateChannel,
+    download_prefix: &str,
 ) -> Result<PathBuf, String> {
     if manifest.sha256.trim().is_empty() {
         return Err(NO_CHECKSUM.to_string());
     }
-    let exe_url = manual_download_url(relay);
+    let exe_url = resolve_binary_url_with_prefix(relay, manifest, channel, download_prefix)?;
     let part = part_exe_path(exe_path);
     if let Err(err) = download_verified(&exe_url, &manifest.sha256, &part).await {
         let _ = std::fs::remove_file(&part);
@@ -380,6 +267,22 @@ pub async fn stage_verified_download(
         return Err(format!("stage {}: {err}", dst.display()));
     }
     Ok(dst)
+}
+
+pub async fn stage_verified_download_for_channel(
+    relay: &str,
+    manifest: &VersionManifest,
+    exe_path: &Path,
+    channel: UpdateChannel,
+) -> Result<PathBuf, String> {
+    stage_verified_download_with_prefix(
+        relay,
+        manifest,
+        exe_path,
+        channel,
+        RELEASES_DOWNLOAD_PREFIX,
+    )
+    .await
 }
 
 async fn save_verified<S, C, E>(
@@ -395,7 +298,7 @@ where
 {
     let mut body = std::pin::pin!(body);
     let mut file =
-        std::fs::File::create(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+        std::fs::File::create(dst).map_err(|err| format!("create {}: {err}", dst.display()))?;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     loop {
@@ -418,7 +321,7 @@ where
         written += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     }
     file.flush()
-        .map_err(|e| format!("write {}: {e}", dst.display()))?;
+        .map_err(|err| format!("write {}: {err}", dst.display()))?;
     drop(file);
 
     if written == 0 {
@@ -432,8 +335,8 @@ where
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut out, b| {
-        write!(out, "{b:02x}").expect("writing to a String cannot fail");
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        write!(out, "{byte:02x}").expect("writing to a String cannot fail");
         out
     })
 }
@@ -453,6 +356,15 @@ pub fn update_with_status(args: &[String]) -> UpdateRun {
             return UpdateRun::idle(2);
         }
     };
+    let want_beta = parsed.boolean("beta");
+    let want_stable = parsed.boolean("stable");
+    if want_beta && want_stable {
+        crate::errln!("cannot pass both --beta and --stable");
+        return UpdateRun::idle(2);
+    }
+    let channel_override = want_beta
+        .then_some(UpdateChannel::Beta)
+        .or_else(|| want_stable.then_some(UpdateChannel::Stable));
     let action = if parsed.boolean("check") {
         UpdateAction::CheckOnly
     } else if parsed.boolean("no-replace") {
@@ -474,7 +386,11 @@ pub fn update_with_status(args: &[String]) -> UpdateRun {
             return UpdateRun::idle(1);
         }
     };
-    let flags = UpdateFlags { action, force };
+    let flags = UpdateFlags {
+        action,
+        force,
+        channel_override,
+    };
     runtime.block_on(run_update(&opts, flags))
 }
 
@@ -490,30 +406,68 @@ enum UpdateAction {
 struct UpdateFlags {
     action: UpdateAction,
     force: bool,
+    channel_override: Option<UpdateChannel>,
+}
+
+fn resolve_channel(
+    store: &UpdateStateStore,
+    channel_override: Option<UpdateChannel>,
+) -> Result<UpdateChannel, String> {
+    match channel_override {
+        Some(next) => {
+            store
+                .set_include_prereleases(next.include_prereleases())
+                .map_err(|err| format!("couldn't save update channel: {err}"))?;
+            Ok(next)
+        }
+        None => Ok(UpdateChannel::from_include_prereleases(
+            store.include_prereleases(),
+        )),
+    }
 }
 
 async fn run_update(opts: &Options, flags: UpdateFlags) -> UpdateRun {
+    let store = UpdateStateStore::for_config(&opts.config);
+    let channel = match resolve_channel(&store, flags.channel_override) {
+        Ok(channel) => channel,
+        Err(err) => {
+            crate::errln!("{err}");
+            return UpdateRun::idle(1);
+        }
+    };
     if flags.action != UpdateAction::CheckOnly
-        && let Err(err) = UpdateStateStore::for_config(&opts.config).clear_skipped_version()
+        && let Err(err) = store.clear_skipped_version()
     {
         tracing::debug!("could not clear skipped version: {err}");
     }
 
     let relay = opts.relay.as_str();
-    let manifest_url = format!("{relay}/dl/handoff-version.json");
+    let manifest_url = match channel {
+        UpdateChannel::Stable => format!("{relay}/dl/handoff-version.json"),
+        UpdateChannel::Beta => format!("{GITHUB_API_BASE}{GITHUB_RELEASES_PATH}"),
+    };
     let current = get_current_version();
+    crate::outln!("channel: {}", channel.label());
     crate::outln!("current: {current}");
     crate::outln!("checking: {manifest_url}");
 
-    let man = match fetch_manifest(&manifest_url).await {
+    let manifest = match fetch_channel_manifest_with(
+        relay,
+        channel,
+        GITHUB_API_BASE,
+        RELEASES_DOWNLOAD_PREFIX,
+        MANIFEST_TIMEOUT,
+    )
+    .await
+    {
         Ok(manifest) => manifest,
         Err(err) => {
             crate::errln!("couldn't reach update manifest: {err}");
             return UpdateRun::idle(1);
         }
     };
-    crate::outln!("latest:  {}", man.version);
-    if let Some(notes) = crate::update_dialog::format_release_notes(&man.notes) {
+    crate::outln!("latest:  {}", manifest.version);
+    if let Some(notes) = crate::update_dialog::format_release_notes(&manifest.notes) {
         if notes.contains('\n') {
             crate::outln!("notes:");
             notes.lines().for_each(|line| crate::outln!("  {line}"));
@@ -522,18 +476,23 @@ async fn run_update(opts: &Options, flags: UpdateFlags) -> UpdateRun {
         }
     }
 
-    if !should_update(&current, &man.version, flags.force) {
+    if !should_update(&current, &manifest.version, flags.force) {
         return UpdateRun::idle(0);
     }
     if flags.action == UpdateAction::CheckOnly {
         crate::outln!("(check-only; not downloading)");
         return UpdateRun::idle(0);
     }
-    install_update(relay, &man, flags.action).await
+    install_update(relay, &manifest, flags.action, channel).await
 }
 
-async fn install_update(relay: &str, man: &VersionManifest, action: UpdateAction) -> UpdateRun {
-    if man.sha256.trim().is_empty() {
+async fn install_update(
+    relay: &str,
+    manifest: &VersionManifest,
+    action: UpdateAction,
+    channel: UpdateChannel,
+) -> UpdateRun {
+    if manifest.sha256.trim().is_empty() {
         crate::errln!("not updating: {NO_CHECKSUM}");
         return UpdateRun::idle(1);
     }
@@ -544,11 +503,18 @@ async fn install_update(relay: &str, man: &VersionManifest, action: UpdateAction
             return UpdateRun::idle(1);
         }
     };
-    let exe_url = manual_download_url(relay);
+    let exe_url = match resolve_binary_url(relay, manifest, channel) {
+        Ok(url) => url,
+        Err(err) => {
+            crate::errln!("not updating: {err}");
+            return UpdateRun::idle(1);
+        }
+    };
     let dst = staged_exe_path(&exe_path);
 
     crate::outln!("downloading: {exe_url} -> {}", dst.display());
-    if let Err(err) = stage_verified_download(relay, man, &exe_path).await {
+    if let Err(err) = stage_verified_download_for_channel(relay, manifest, &exe_path, channel).await
+    {
         crate::errln!("download failed: {err}");
         return UpdateRun::idle(1);
     }
@@ -570,10 +536,10 @@ async fn install_update(relay: &str, man: &VersionManifest, action: UpdateAction
         return UpdateRun::idle(1);
     }
     if action == UpdateAction::InstallAndRelaunch {
-        crate::outln!("Relaunching Handoff {}...", man.version);
+        crate::outln!("Relaunching Handoff {}...", manifest.version);
         let args = relaunch_args_from(&original_cli_args());
         if let Err(err) = spawn_relaunched(&exe_path, &args) {
-            let version = &man.version;
+            let version = &manifest.version;
             tracing::info!("couldn't relaunch Handoff {version}: {err}");
             crate::errln!(
                 "Updated to {version}, but couldn't relaunch automatically: {err}. \
@@ -587,7 +553,7 @@ async fn install_update(relay: &str, man: &VersionManifest, action: UpdateAction
             relaunched: true,
         };
     }
-    crate::outln!("updated. Restart handoff to use {}", man.version);
+    crate::outln!("updated. Restart handoff to use {}", manifest.version);
     UpdateRun::idle(0)
 }
 
@@ -596,6 +562,7 @@ mod tests {
     use super::*;
     use futures_util::stream;
     use std::convert::Infallible;
+    use std::time::SystemTime;
     use tokio::sync::mpsc;
 
     #[test]
@@ -657,9 +624,10 @@ mod tests {
 
     #[test]
     fn manifest_decodes_with_missing_fields() {
-        let m: VersionManifest = serde_json::from_str(r#"{"version":"2026.8.19.0"}"#).unwrap();
-        assert_eq!(m.version, "2026.8.19.0");
-        assert_eq!(m.sha256, "");
+        let manifest: VersionManifest =
+            serde_json::from_str(r#"{"version":"2026.8.19.0"}"#).unwrap();
+        assert_eq!(manifest.version, "2026.8.19.0");
+        assert_eq!(manifest.sha256, "");
     }
 
     #[test]
@@ -824,6 +792,8 @@ mod tests {
                 "update",
                 "--relaunch",
                 "--force",
+                "--beta",
+                "--stable=false",
                 "--relay",
                 "https://r",
                 "--config",
@@ -915,5 +885,168 @@ mod tests {
         assert_eq!(run.code, 1);
         assert!(!run.relaunched);
         assert_eq!(store.skipped_version().as_deref(), Some("2026.8.19.0"));
+    }
+
+    #[test]
+    fn update_rejects_conflicting_beta_and_stable_flags() {
+        let temp_directory = tempfile::tempdir().unwrap();
+        let config_path = temp_directory.path().join("config.json");
+        let store = UpdateStateStore::at(temp_directory.path().join("update-state.json"));
+        store.set_include_prereleases(true).unwrap();
+
+        let args = vec![
+            "--config".to_string(),
+            config_path.display().to_string(),
+            "--beta".to_string(),
+            "--stable".to_string(),
+        ];
+        let run = update_with_status(&args);
+        assert_eq!(run.code, 2);
+        assert!(!run.relaunched);
+        assert!(store.include_prereleases());
+    }
+
+    #[test]
+    fn resolve_channel_persists_overrides_and_stable_flag_clears_beta() {
+        let temp_directory = tempfile::tempdir().unwrap();
+        let config_path = temp_directory.path().join("config.json");
+        let store = UpdateStateStore::at(temp_directory.path().join("update-state.json"));
+
+        assert_eq!(resolve_channel(&store, None), Ok(UpdateChannel::Stable));
+        assert_eq!(
+            resolve_channel(&store, Some(UpdateChannel::Beta)),
+            Ok(UpdateChannel::Beta)
+        );
+        assert!(store.include_prereleases());
+        assert_eq!(resolve_channel(&store, None), Ok(UpdateChannel::Beta));
+
+        let args = vec![
+            "--relay".to_string(),
+            "http://127.0.0.1:9".to_string(),
+            "--config".to_string(),
+            config_path.display().to_string(),
+            "--stable".to_string(),
+            "--check".to_string(),
+        ];
+        let run = update_with_status(&args);
+        assert_eq!(run.code, 1);
+        assert!(!store.include_prereleases());
+    }
+
+    fn spawn_mock_github(
+        listener: tokio::net::TcpListener,
+        releases_with_manifest: String,
+        releases_fallback: String,
+        asset_manifest: String,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let served_step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buffer = [0u8; 2048];
+                let bytes_read = socket.read(&mut buffer).await.unwrap();
+                let request = String::from_utf8_lossy(&buffer[..bytes_read]);
+                let first = request.lines().next().unwrap_or("");
+                let body = if first.starts_with("GET /repos/RealWhyKnot/Handoff/releases?") {
+                    let lower = request.to_ascii_lowercase();
+                    assert!(
+                        lower.contains("accept: application/vnd.github+json"),
+                        "{request}"
+                    );
+                    assert!(lower.contains("user-agent: handoff/"), "{request}");
+                    let index = served_step.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    if index == 0 {
+                        releases_with_manifest.clone()
+                    } else {
+                        releases_fallback.clone()
+                    }
+                } else if first.starts_with("GET /download/v2026.12.3.0-ABCD/handoff-version.json ")
+                {
+                    asset_manifest.clone()
+                } else {
+                    "{}".to_owned()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn fetch_beta_manifest_checks_headers_asset_preference_and_digest_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let download_prefix = format!("{base}/download/");
+        let sha = sha_of(b"beta-binary");
+        let manifest_url = format!("{download_prefix}v2026.12.3.0-ABCD/handoff-version.json");
+        let exe_url = format!("{download_prefix}v2026.12.3.0-ABCD/handoff.exe");
+        let fallback_url = format!("{download_prefix}v2026.12.5.0-BEEF/handoff.exe");
+
+        let releases_with_manifest = serde_json::json!([
+            {"tag_name": "v2026.12.4.0-DRAFT", "draft": true, "prerelease": true, "assets": []},
+            {
+                "tag_name": "v2026.12.3.0-ABCD",
+                "draft": false,
+                "prerelease": true,
+                "body": "fallback body",
+                "assets": [
+                    {"name": "handoff-version.json", "browser_download_url": manifest_url},
+                    {"name": "handoff.exe", "browser_download_url": exe_url}
+                ]
+            }
+        ])
+        .to_string();
+        let asset_manifest = serde_json::json!({
+            "version": "2026.12.3.0-ABCD",
+            "sha256": sha,
+            "notes": "- From asset manifest",
+            "url": exe_url
+        })
+        .to_string();
+        let releases_fallback = serde_json::json!([{
+            "tag_name": "v2026.12.5.0-BEEF",
+            "draft": false,
+            "prerelease": true,
+            "body": "- From release body",
+            "assets": [{
+                "name": "handoff.exe",
+                "browser_download_url": fallback_url,
+                "digest": format!("sha256:{sha}")
+            }]
+        }])
+        .to_string();
+
+        let server = spawn_mock_github(
+            listener,
+            releases_with_manifest,
+            releases_fallback,
+            asset_manifest,
+        );
+
+        let from_asset =
+            fetch_beta_manifest_with_base(&base, &download_prefix, QUICK_CHECK_TIMEOUT)
+                .await
+                .unwrap();
+        assert_eq!(from_asset.version, "2026.12.3.0-ABCD");
+        assert_eq!(from_asset.notes, "- From asset manifest");
+        assert_eq!(from_asset.url, exe_url);
+
+        let from_executable =
+            fetch_beta_manifest_with_base(&base, &download_prefix, QUICK_CHECK_TIMEOUT)
+                .await
+                .unwrap();
+        assert_eq!(from_executable.version, "2026.12.5.0-BEEF");
+        assert_eq!(from_executable.sha256, sha);
+        assert_eq!(from_executable.notes, "- From release body");
+        assert_eq!(from_executable.url, fallback_url);
+        server.abort();
     }
 }
