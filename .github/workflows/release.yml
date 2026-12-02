@@ -84,20 +84,37 @@ jobs:
           manifest: "false"
           sidecar: "true"
 
+      - name: Build the changelog
+        id: changelog
+        uses: RealWhyKnot/workflows/release-notes@v1
+        with:
+          tag: ${{ steps.ver.outputs.tag }}
+          title: Handoff ${{ steps.ver.outputs.tag }}
+
       - name: Write release manifest
         shell: pwsh
         env:
           HANDOFF_VERSION: ${{ steps.ver.outputs.version }}
           HANDOFF_TAG: ${{ steps.ver.outputs.tag }}
           EXE_SHA256: ${{ steps.exe-checksum.outputs.sha256 }}
+          CHANGELOG_PATH: ${{ steps.changelog.outputs.file }}
         run: |
+          $notesText = "Release $env:HANDOFF_TAG"
+          if ($env:CHANGELOG_PATH -and (Test-Path -LiteralPath $env:CHANGELOG_PATH)) {
+            $raw = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $env:CHANGELOG_PATH).Path)
+            $clean = ($raw -replace "`r`n", "`n").Trim()
+            $clean = [regex]::Replace($clean, '\A#\s+[^\n]*(?:\n+)?', '')
+            $clean = [regex]::Replace($clean, '(?ms)(?:\A|\n)#{2,3}\s+Checksums?\b.*\z', '')
+            $clean = $clean.Trim()
+            if ($clean) { $notesText = $clean }
+          }
           $manifest = [ordered]@{
             version = $env:HANDOFF_VERSION
             sha256  = $env:EXE_SHA256
             url     = "https://github.com/${{ github.repository }}/releases/download/$env:HANDOFF_TAG/handoff.exe"
-            notes   = "Release $env:HANDOFF_TAG"
+            notes   = $notesText
           }
-          $manifest | ConvertTo-Json -Compress | Out-File -FilePath handoff-version.json -Encoding ASCII
+          $manifest | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii | Out-File -FilePath handoff-version.json -Encoding ASCII
           Get-Content handoff-version.json
 
       - name: Checksum release manifest
@@ -106,13 +123,6 @@ jobs:
           archives: handoff-version.json
           manifest: "false"
           sidecar: "true"
-
-      - name: Build the changelog
-        id: changelog
-        uses: RealWhyKnot/workflows/release-notes@v1
-        with:
-          tag: ${{ steps.ver.outputs.tag }}
-          title: Handoff ${{ steps.ver.outputs.tag }}
 
       - name: Compose release notes
         id: body
