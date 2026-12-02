@@ -48,9 +48,9 @@ $entries = $volumes |
 } | ConvertTo-Json -Compress -Depth 4
 ";
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     for spec in load_specs(include_str!("specs/storage.json")) {
-        r.register_spec(spec, handler(storage_volumes));
+        router.register_spec(spec, handler(storage_volumes));
     }
 }
 
@@ -87,15 +87,15 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     #[test]
     fn registers_storage_volumes() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["storage.volumes"]);
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["storage.volumes"]);
     }
 
     #[test]

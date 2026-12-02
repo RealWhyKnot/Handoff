@@ -23,24 +23,24 @@ pub(crate) fn has_range(args: &Args) -> bool {
 pub(crate) fn range(args: &Args, cancel: &CancellationToken) -> CapResult {
     let start = crate::util::positive_u64(int_arg(args, "start_line").unwrap_or(1).max(1));
     let asked_end = match int_arg(args, "end_line") {
-        Some(e) => {
-            let e = crate::util::positive_u64(e.max(1));
-            if e < start {
+        Some(value) => {
+            let parsed = crate::util::positive_u64(value.max(1));
+            if parsed < start {
                 return Err(err("fs.read: start_line is after end_line"));
             }
-            e
+            parsed
         }
         None => start + MAX_LINES - 1,
     };
     let end = asked_end.min(start + MAX_LINES - 1);
-    let o = open("fs.read", args)?;
-    forward(o, "range", start, end, asked_end > end, cancel)
+    let opened = open("fs.read", args)?;
+    forward(opened, "range", start, end, asked_end > end, cancel)
 }
 
 pub(crate) fn head(args: &Args, cancel: &CancellationToken) -> CapResult {
     let lines = line_count_arg(args);
-    let o = open("fs.head", args)?;
-    forward(o, "head", 1, lines, false, cancel)
+    let opened = open("fs.head", args)?;
+    forward(opened, "head", 1, lines, false, cancel)
 }
 
 fn forward(

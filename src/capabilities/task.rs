@@ -4,7 +4,8 @@ use super::proc::{fill, int_arg, load_specs, string_arg};
 use super::pwsh::ps_single_quote;
 use super::pwsh_out::run_pwsh_json;
 
-const TEMPLATE: &str = r#"
+const TEMPLATE: &str = concat!(
+    r#"
 $prefix = @@PREFIX@@
 $state  = @@STATE@@
 $max    = @@MAX@@
@@ -23,11 +24,15 @@ $results = $tasks |
     Select-Object -First $max |
     ForEach-Object {
         $info = $null
-        try { $info = $_ | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue } catch { $info = $null }
+        "#,
+    r#"try { $info = $_ | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue } "#,
+    r#"catch { $info = $null }
         $triggers = @()
         foreach ($trig in @($_.Triggers)) {
             $triggers += [ordered]@{
-                type       = if ($trig.CimClass) { [string]$trig.CimClass.CimClassName } else { 'Unknown' }
+                "#,
+    r#"type       = if ($trig.CimClass) { [string]$trig.CimClass.CimClassName } "#,
+    r#"else { 'Unknown' }
                 enabled    = [bool]$trig.Enabled
                 start      = if ($trig.StartBoundary) { [string]$trig.StartBoundary } else { $null }
             }
@@ -35,7 +40,9 @@ $results = $tasks |
         $actions = @()
         foreach ($act in @($_.Actions)) {
             $actions += [ordered]@{
-                type     = if ($act.CimClass) { [string]$act.CimClass.CimClassName } else { 'Unknown' }
+                "#,
+    r#"type     = if ($act.CimClass) { [string]$act.CimClass.CimClassName } "#,
+    r#"else { 'Unknown' }
                 execute  = $act.Execute
                 arguments = $act.Arguments
             }
@@ -46,8 +53,12 @@ $results = $tasks |
             state       = [string]$_.State
             author      = [string]$_.Author
             description = [string]$_.Description
-            last_run    = if ($info -and $info.LastRunTime) { $info.LastRunTime.ToUniversalTime().ToString("o") } else { $null }
-            next_run    = if ($info -and $info.NextRunTime) { $info.NextRunTime.ToUniversalTime().ToString("o") } else { $null }
+            "#,
+    r#"last_run    = if ($info -and $info.LastRunTime) { "#,
+    r#"$info.LastRunTime.ToUniversalTime().ToString("o") } else { $null }
+            "#,
+    r#"next_run    = if ($info -and $info.NextRunTime) { "#,
+    r#"$info.NextRunTime.ToUniversalTime().ToString("o") } else { $null }
             last_result = if ($info) { [int]$info.LastTaskResult } else { $null }
             triggers    = $triggers
             actions     = $actions
@@ -61,11 +72,12 @@ $results = $tasks |
     max     = $max
     entries = @($results)
 } | ConvertTo-Json -Compress -Depth 6
-"#;
+"#,
+);
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     for spec in load_specs(include_str!("specs/task.json")) {
-        r.register_spec(spec, handler(task_list));
+        router.register_spec(spec, handler(task_list));
     }
 }
 
@@ -124,16 +136,16 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     #[test]
     fn registers_task_list() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["task.list"]);
-        assert_eq!(r.spec_for("task.list").unwrap().params.len(), 3);
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["task.list"]);
+        assert_eq!(router.spec_for("task.list").unwrap().params.len(), 3);
     }
 
     #[test]

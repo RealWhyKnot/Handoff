@@ -4,7 +4,8 @@ use super::proc::{fill, go_quote, int_arg, string_arg};
 use super::pwsh::ps_single_quote;
 use super::pwsh_out::run_pwsh_json;
 
-const SNAPSHOT_TEMPLATE: &str = r#"
+const SNAPSHOT_TEMPLATE: &str = concat!(
+    r#"
 $start = (Get-Date).AddMinutes(-@@SINCE@@)
 $channel = @@CHANNEL@@
 $provider = @@PROVIDER@@
@@ -27,11 +28,16 @@ try {
     }
     $raw = @()
 }
-$events = @($raw | Select-Object @{n='time';e={$_.TimeCreated.ToUniversalTime().ToString("o")}},LevelDisplayName,Id,ProviderName,Message)
+"#,
+    r#"$events = @($raw | Select-Object "#,
+    r#"@{n='time';e={$_.TimeCreated.ToUniversalTime().ToString("o")}},"#,
+    r#"LevelDisplayName,Id,ProviderName,Message)
 ConvertTo-Json -InputObject $events -Compress -Depth 4
-"#;
+"#,
+);
 
-const CRASHES_TEMPLATE: &str = r#"
+const CRASHES_TEMPLATE: &str = concat!(
+    r#"
 $since = (Get-Date).AddDays(-@@DAYS@@)
 $max = @@MAX@@
 function First-Line($m) {
@@ -44,7 +50,10 @@ function Prop($e, $i) {
 }
 function Find($log, $provider, $id) {
     try {
-        @(Get-WinEvent -FilterHashtable @{ LogName = $log; ProviderName = $provider; Id = $id; StartTime = $since } -MaxEvents $max -ErrorAction Stop)
+        "#,
+    r#"@(Get-WinEvent -FilterHashtable @{ "#,
+    r#"LogName = $log; ProviderName = $provider; Id = $id; StartTime = $since } "#,
+    r#"-MaxEvents $max -ErrorAction Stop)
     } catch { @() }
 }
 function When($e) { $e.TimeCreated.ToUniversalTime().ToString("o") }
@@ -91,7 +100,9 @@ if (Test-Path -LiteralPath $dumpDir) {
     try {
         $dumps.files = @(Get-ChildItem -LiteralPath $dumpDir -Filter *.dmp -File -ErrorAction Stop |
             Sort-Object LastWriteTime -Descending | Select-Object -First 50 | ForEach-Object {
-                [ordered]@{ name = $_.Name; path = $_.FullName; size_bytes = [int64]$_.Length; modified_utc = $_.LastWriteTimeUtc.ToString("o") }
+                "#,
+    r#"[ordered]@{ name = $_.Name; path = $_.FullName; size_bytes = [int64]$_.Length; "#,
+    r#"modified_utc = $_.LastWriteTimeUtc.ToString("o") }
             })
         $dumps.readable = $true
     } catch [System.UnauthorizedAccessException] {
@@ -110,19 +121,24 @@ $full = Join-Path $env:SystemRoot 'MEMORY.DMP'
 $fullDump = $null
 try {
     $item = Get-Item -LiteralPath $full -ErrorAction Stop
-    $fullDump = [ordered]@{ path = $full; size_bytes = [int64]$item.Length; modified_utc = $item.LastWriteTimeUtc.ToString("o") }
+    "#,
+    r#"$fullDump = [ordered]@{ path = $full; size_bytes = [int64]$item.Length; "#,
+    r#"modified_utc = $item.LastWriteTimeUtc.ToString("o") }
 } catch {}
 $all = @($rows)
 [ordered]@{
     since_days = @@DAYS@@
-    unexpected_shutdowns = @($all | Where-Object { $_.kind -eq 'unexpected_restart' -or $_.kind -eq 'unexpected_shutdown' }).Count
+    "#,
+    r#"unexpected_shutdowns = @($all | Where-Object { "#,
+    r#"$_.kind -eq 'unexpected_restart' -or $_.kind -eq 'unexpected_shutdown' }).Count
     blue_screens = @($all | Where-Object { $_.kind -eq 'bugcheck' }).Count
     app_crashes = @($all | Where-Object { $_.kind -eq 'app_crash' }).Count
     events = @($all | Sort-Object { $_.time } -Descending | Select-Object -First $max)
     minidumps = $dumps
     full_memory_dump = $fullDump
 } | ConvertTo-Json -Compress -Depth 5
-"#;
+"#,
+);
 
 const PROVIDERS_TEMPLATE: &str = r"
 $prefix = @@PREFIX@@
@@ -144,9 +160,9 @@ $logs |
     ConvertTo-Json -Compress -Depth 4
 ";
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/evt.json"),
         vec![
             ("evt.snapshot", handler(evt_snapshot)),
@@ -163,12 +179,16 @@ pub fn valid_log_name(name: &str) -> bool {
         && !name.contains("..")
         && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || " -_./()".contains(c))
+            .all(|character| character.is_ascii_alphanumeric() || " -_./()".contains(character))
 }
 
 pub fn event_ids(raw: &str) -> Result<Vec<u32>, HandlerError> {
     let mut ids = Vec::new();
-    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+    for part in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
         match part.parse::<u32>() {
             Ok(id) if id <= 65535 => ids.push(id),
             _ => {
@@ -214,9 +234,10 @@ pub fn snapshot_script(args: &Args) -> Result<String, HandlerError> {
         "information" => "0,1,2,3,4",
         "verbose" => "0,1,2,3,4,5",
         _ => {
-            return Err(HandlerError::plain(
-                "evt.snapshot: level must be all, critical, error, warning, information, or verbose",
-            ));
+            return Err(HandlerError::plain(concat!(
+                "evt.snapshot: level must be all, critical, error, ",
+                "warning, information, or verbose",
+            )));
         }
     };
     if !valid_log_name(&channel) {
@@ -309,22 +330,22 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     #[test]
     fn registers_the_event_log_kinds_with_labelled_specs() {
-        let mut r = Router::new();
-        register(&mut r);
+        let mut router = Router::new();
+        register(&mut router);
         assert_eq!(
-            r.kinds(),
+            router.kinds(),
             vec!["evt.crashes", "evt.providers", "evt.snapshot"]
         );
-        for spec in r.specs() {
+        for spec in router.specs() {
             assert!(!spec.label.is_empty(), "{} has no label", spec.kind);
         }
-        let crashes = r.spec_for("evt.crashes").unwrap();
+        let crashes = router.spec_for("evt.crashes").unwrap();
         assert!(!crashes.risky && crashes.default_timeout_ms > 0);
     }
 
@@ -412,7 +433,7 @@ mod tests {
         assert!(snapshot_script(&args(json!({"event_id": "41,abc"}))).is_err());
         assert!(snapshot_script(&args(json!({"event_id": "70000"}))).is_err());
         let many = (1..=21)
-            .map(|n| n.to_string())
+            .map(|number| number.to_string())
             .collect::<Vec<_>>()
             .join(",");
         assert!(snapshot_script(&args(json!({"event_id": many}))).is_err());

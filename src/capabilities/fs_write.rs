@@ -21,9 +21,9 @@ use crate::dispatch::{CapResult, HandlerError, Router, for_display, handler};
 use super::consent::require_risk_consent_showing;
 pub(crate) use super::fs_guard::{guard_delete_path, guard_write_path};
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/fs_write.json"),
         vec![
             (
@@ -55,7 +55,8 @@ pub fn register(r: &mut Router) {
                     let path = local_path("fs.mkdir", &str_arg(&args, "path").unwrap_or_default())?;
                     guard_write_path("fs.mkdir", &path)?;
                     let summary = format!(
-                        "Creates the folder {} on this computer, along with any missing parent folders.",
+                        "Creates the folder {} on this computer, \
+                         along with any missing parent folders.",
                         shown_path(&path)
                     );
                     require_risk_consent_showing(&ctx, "fs.mkdir", &summary, path_detail(&path))
@@ -94,25 +95,25 @@ const PATH_TAIL_MAX: usize = 260;
 pub(crate) fn shown_path(path: &str) -> String {
     let clean = for_display(path, usize::MAX, 1).text;
     let chars: Vec<char> = clean.chars().collect();
-    let n = chars.len();
-    if n <= PATH_SHOWN {
+    let len = chars.len();
+    if len <= PATH_SHOWN {
         return clean;
     }
-    let sep = |c: &char| *c == '\\' || *c == '/';
-    let mut tail_start = chars[..n - 1]
+    let is_separator = |character: &char| *character == '\\' || *character == '/';
+    let mut tail_start = chars[..len - 1]
         .iter()
-        .rposition(sep)
-        .map_or(0, |i| i + 1)
-        .max(n - PATH_TAIL_MAX);
-    while n - tail_start < PATH_TAIL_MIN {
-        match chars[..tail_start - 1].iter().rposition(sep) {
-            Some(i) if n - (i + 1) <= PATH_TAIL_MAX => tail_start = i + 1,
+        .rposition(is_separator)
+        .map_or(0, |index| index + 1)
+        .max(len - PATH_TAIL_MAX);
+    while len - tail_start < PATH_TAIL_MIN {
+        match chars[..tail_start - 1].iter().rposition(is_separator) {
+            Some(index) if len - (index + 1) <= PATH_TAIL_MAX => tail_start = index + 1,
             _ => break,
         }
     }
     let mut head_end = PATH_HEAD;
-    if let Some(i) = chars[..head_end].iter().rposition(sep) {
-        head_end = i + 1;
+    if let Some(index) = chars[..head_end].iter().rposition(is_separator) {
+        head_end = index + 1;
     }
     let head: String = chars[..head_end].iter().collect();
     let tail: String = chars[tail_start..].iter().collect();
@@ -199,7 +200,7 @@ fn upload_commit(up: Upload) -> CapResult {
             mkdir_all(&parent)?;
         }
     }
-    fs::write(&path, &up.data).map_err(|e| path_err("open", &path, &e))?;
+    fs::write(&path, &up.data).map_err(|err| path_err("open", &path, &err))?;
     Ok(json!({
         "path": path,
         "size": up.data.len(),
@@ -209,7 +210,7 @@ fn upload_commit(up: Upload) -> CapResult {
 
 fn mkdir(path: &str) -> CapResult {
     mkdir_all(path)?;
-    let info = stat(path).map_err(|e| path_err("GetFileAttributesEx", path, &e))?;
+    let info = stat(path).map_err(|err| path_err("GetFileAttributesEx", path, &err))?;
     Ok(json!({
         "path": path,
         "dir": info.dir,
@@ -226,17 +227,19 @@ pub(crate) fn mkdir_all(path: &str) -> Result<(), HandlerError> {
             "mkdir {path}: not a directory"
         )));
     }
-    let b = path.as_bytes();
-    let mut i = b.len();
-    while i > 0 && (b[i - 1] == b'\\' || b[i - 1] == b'/') {
-        i -= 1;
+    let bytes = path.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && (bytes[end - 1] == b'\\' || bytes[end - 1] == b'/') {
+        end -= 1;
     }
-    let mut j = i;
-    while j > 0 && !(b[j - 1] == b'\\' || b[j - 1] == b'/') {
-        j -= 1;
+    let mut separator_index = end;
+    while separator_index > 0
+        && !(bytes[separator_index - 1] == b'\\' || bytes[separator_index - 1] == b'/')
+    {
+        separator_index -= 1;
     }
-    if j > 1 {
-        let mut parent = path[..j - 1].to_string();
+    if separator_index > 1 {
+        let mut parent = path[..separator_index - 1].to_string();
         if parent.len() == volume_len(&parent) && parent.len() == 2 {
             parent.push('\\');
         }
@@ -244,19 +247,19 @@ pub(crate) fn mkdir_all(path: &str) -> Result<(), HandlerError> {
     }
     match fs::create_dir(path) {
         Ok(()) => Ok(()),
-        Err(e) => {
+        Err(err) => {
             if let Ok(info) = lstat(path)
                 && info.dir
             {
                 return Ok(());
             }
-            Err(path_err("mkdir", path, &e))
+            Err(path_err("mkdir", path, &err))
         }
     }
 }
 
 pub(super) fn delete(path: &str, recursive: bool) -> CapResult {
-    let info = lstat(path).map_err(|e| path_err("GetFileAttributesEx", path, &e))?;
+    let info = lstat(path).map_err(|err| path_err("GetFileAttributesEx", path, &err))?;
     if info.dir && !recursive {
         return Err(err(format!(
             "fs.delete: {path} is a directory (pass recursive=true to remove it)"
@@ -265,9 +268,9 @@ pub(super) fn delete(path: &str, recursive: bool) -> CapResult {
     let res: io::Result<()> = if info.dir {
         fs::remove_dir_all(path)
     } else {
-        fs::remove_file(path).or_else(|e| fs::remove_dir(path).map_err(|_also_failed| e))
+        fs::remove_file(path).or_else(|err| fs::remove_dir(path).map_err(|_also_failed| err))
     };
-    res.map_err(|e| path_err("remove", path, &e))?;
+    res.map_err(|err| path_err("remove", path, &err))?;
     Ok(json!({
         "path": path,
         "dir": info.dir,
@@ -278,11 +281,11 @@ pub(super) fn delete(path: &str, recursive: bool) -> CapResult {
 }
 
 pub(crate) fn go_base64_decode(src: &str) -> Result<Vec<u8>, usize> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
+    fn val(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
             b'+' => Some(62),
             b'/' => Some(63),
             _ => None,
@@ -295,28 +298,28 @@ pub(crate) fn go_base64_decode(src: &str) -> Result<Vec<u8>, usize> {
         let mut dbuf = [0u8; 4];
         let mut dlen = 4;
         let mut trailing: Option<usize> = None;
-        let mut j = 0;
-        while j < 4 {
+        let mut index = 0;
+        while index < 4 {
             if si == src.len() {
-                if j == 0 {
+                if index == 0 {
                     return Ok(out);
                 }
-                return Err(si - j);
+                return Err(si - index);
             }
-            let c = src[si];
+            let byte = src[si];
             si += 1;
-            if let Some(v) = val(c) {
-                dbuf[j] = v;
-                j += 1;
+            if let Some(bits) = val(byte) {
+                dbuf[index] = bits;
+                index += 1;
                 continue;
             }
-            if c == b'\n' || c == b'\r' {
+            if byte == b'\n' || byte == b'\r' {
                 continue;
             }
-            if c != b'=' {
+            if byte != b'=' {
                 return Err(si - 1);
             }
-            match j {
+            match index {
                 0 | 1 => return Err(si - 1),
                 2 => {
                     while si < src.len() && (src[si] == b'\n' || src[si] == b'\r') {
@@ -338,14 +341,14 @@ pub(crate) fn go_base64_decode(src: &str) -> Result<Vec<u8>, usize> {
             if si < src.len() {
                 trailing = Some(si);
             }
-            dlen = j;
+            dlen = index;
             break;
         }
-        let v = u32::from(dbuf[0]) << 18
+        let combined = u32::from(dbuf[0]) << 18
             | u32::from(dbuf[1]) << 12
             | u32::from(dbuf[2]) << 6
             | u32::from(dbuf[3]);
-        let [_, high, mid, low] = v.to_be_bytes();
+        let [_, high, mid, low] = combined.to_be_bytes();
         let bytes = [high, mid, low];
         out.extend_from_slice(&bytes[..dlen - 1]);
         if let Some(off) = trailing {
@@ -365,23 +368,23 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     fn router() -> Router {
-        let mut r = Router::new();
-        register(&mut r);
-        r
+        let mut router = Router::new();
+        register(&mut router);
+        router
     }
 
     fn prompt(allow: bool) -> (Prompt, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&calls);
-        let p: Prompt = Arc::new(move |_, _| {
-            let c = Arc::clone(&c);
+        let calls_handle = Arc::clone(&calls);
+        let prompt_fn: Prompt = Arc::new(move |_, _| {
+            let calls_handle = Arc::clone(&calls_handle);
             Box::pin(async move {
-                c.fetch_add(1, Ordering::SeqCst);
+                calls_handle.fetch_add(1, Ordering::SeqCst);
                 Ok(if allow {
                     crate::consent::Answer::ForGrant
                 } else {
@@ -389,11 +392,11 @@ mod tests {
                 })
             })
         });
-        (p, calls)
+        (prompt_fn, calls)
     }
 
-    async fn run(kind: &str, v: Value) -> crate::dispatch::Outcome {
-        router().dispatch(Ctx::default(), kind, args(v)).await
+    async fn run(kind: &str, value: Value) -> crate::dispatch::Outcome {
+        router().dispatch(Ctx::default(), kind, args(value)).await
     }
 
     #[test]
@@ -409,8 +412,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("victim.txt");
         fs::write(&path, "keep").unwrap();
-        let (p, calls) = prompt(false);
-        let _guard = SessionGuard::with_prompt(p);
+        let (prompt_fn, calls) = prompt(false);
+        let _guard = SessionGuard::with_prompt(prompt_fn);
         let out = run("fs.delete", json!({"path": path})).await;
         assert!(!out.ok);
         assert_eq!(out.error, "the host declined this request");
@@ -423,8 +426,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("victim.txt");
         fs::write(&path, "delete").unwrap();
-        let (p, _) = prompt(true);
-        let _guard = SessionGuard::with_prompt(p);
+        let (prompt_fn, _) = prompt(true);
+        let _guard = SessionGuard::with_prompt(prompt_fn);
         let out = run("fs.delete", json!({"path": path})).await;
         assert!(out.ok, "{}", out.error);
         assert!(!path.exists());
@@ -480,7 +483,7 @@ mod tests {
             let out = guard_delete_path(&path);
             assert!(
                 out.as_ref()
-                    .is_err_and(|e| e.message.contains("won't delete")),
+                    .is_err_and(|err| err.message.contains("won't delete")),
                 "{path}: {out:?}"
             );
         }
@@ -505,11 +508,13 @@ mod tests {
             ("C:\\ProgramData\\ssh", "SSH keys"),
             ("D:\\ProgramData\\SSH\\sshd_config", "SSH keys"),
             (
-                "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.lnk",
+                "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\\
+                 Startup\\run.lnk",
                 "Startup folder",
             ),
             (
-                "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+                "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\\
+                 Startup",
                 "Startup folder",
             ),
             (
@@ -535,7 +540,7 @@ mod tests {
         ] {
             for kind in ["fs.upload", "fs.mkdir", "fs.write"] {
                 let out = guard_write_path(kind, path);
-                let msg = out.as_ref().err().map_or_default(|e| e.message.clone());
+                let msg = out.as_ref().err().map_or_default(|err| err.message.clone());
                 assert!(
                     msg.starts_with(&format!("{kind}: ")) && msg.contains(why),
                     "{kind} {path}: {out:?}"
@@ -553,7 +558,8 @@ mod tests {
             "C:\\Users\\bob\\sshkeys-backup\\readme.txt",
             "C:\\Users\\bob\\Documents\\PowerShell\\Scripts\\fix.ps1",
             "C:\\Users\\bob\\Documents\\profile.ps1",
-            "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Tools\\x.lnk",
+            "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Tools\\\
+             x.lnk",
             "C:\\ProgramData\\sshd-backup\\notes.txt",
         ] {
             assert!(
@@ -565,9 +571,9 @@ mod tests {
     }
 
     fn write_router() -> Router {
-        let mut r = router();
-        super::super::fs_text::register(&mut r);
-        r
+        let mut router = router();
+        super::super::fs_text::register(&mut router);
+        router
     }
 
     fn write_attempts(path: &Path) -> Vec<(&'static str, Value)> {
@@ -592,15 +598,17 @@ mod tests {
         fs::create_dir(&ssh).unwrap();
         let keys = ssh.join("authorized_keys");
         fs::write(&keys, "original").unwrap();
-        let (p, calls) = prompt(true);
-        let _guard = SessionGuard::with_prompt(p);
+        let (prompt_fn, calls) = prompt(true);
+        let _guard = SessionGuard::with_prompt(prompt_fn);
         for target in [
             keys.clone(),
             ssh.join("sub").join("authorized_keys"),
             ssh.clone(),
         ] {
-            for (kind, a) in write_attempts(&target) {
-                let out = write_router().dispatch(Ctx::default(), kind, args(a)).await;
+            for (kind, attempt) in write_attempts(&target) {
+                let out = write_router()
+                    .dispatch(Ctx::default(), kind, args(attempt))
+                    .await;
                 assert!(!out.ok, "{kind} {target:?} went through");
                 assert!(out.error.contains("SSH keys"), "{kind}: {}", out.error);
             }
@@ -626,15 +634,17 @@ mod tests {
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
-        let (p, calls) = prompt(true);
-        let _guard = SessionGuard::with_prompt(p);
+        let (prompt_fn, calls) = prompt(true);
+        let _guard = SessionGuard::with_prompt(prompt_fn);
         for target in [
             link.join("authorized_keys"),
             link.join("new").join("authorized_keys"),
             link.clone(),
         ] {
-            for (kind, a) in write_attempts(&target) {
-                let out = write_router().dispatch(Ctx::default(), kind, args(a)).await;
+            for (kind, attempt) in write_attempts(&target) {
+                let out = write_router()
+                    .dispatch(Ctx::default(), kind, args(attempt))
+                    .await;
                 assert!(!out.ok, "{kind} {target:?} followed the junction");
                 assert!(out.error.contains("SSH keys"), "{kind}: {}", out.error);
             }
@@ -654,7 +664,7 @@ mod tests {
         let out = guard_write_path("fs.upload", &format!("{short}\\Evil\\x.dll"));
         assert!(
             out.as_ref()
-                .is_err_and(|e| e.message.contains("installed programs need it")),
+                .is_err_and(|err| err.message.contains("installed programs need it")),
             "{out:?}"
         );
     }
@@ -663,14 +673,14 @@ mod tests {
     async fn consent_is_requested_before_probing_the_filesystem() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("does-not-exist.txt");
-        let (p, calls) = prompt(false);
-        let _guard = SessionGuard::with_prompt(p);
+        let (prompt_fn, calls) = prompt(false);
+        let _guard = SessionGuard::with_prompt(prompt_fn);
         let out = run("fs.delete", json!({"path": missing})).await;
         assert_eq!(out.error, "the host declined this request");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        let (p, calls) = prompt(false);
-        super::super::consent::set_session_ledger(Arc::new(crate::consent::Ledger::new(p)));
+        let (prompt_fn, calls) = prompt(false);
+        super::super::consent::set_session_ledger(Arc::new(crate::consent::Ledger::new(prompt_fn)));
         let out = run("fs.upload", json!({"path": missing, "data_base64": "aGk="})).await;
         assert_eq!(out.error, "the host declined this request");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -681,8 +691,8 @@ mod tests {
     async fn upload_writes_checks_the_hash_and_refuses_to_clobber() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("deep").join("er").join("file.bin");
-        let (p, _) = prompt(true);
-        let _guard = SessionGuard::with_prompt(p);
+        let (prompt_fn, _) = prompt(true);
+        let _guard = SessionGuard::with_prompt(prompt_fn);
         let sha = "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4";
 
         let bad = run(
@@ -735,8 +745,8 @@ mod tests {
     async fn mkdir_creates_nested_directories_and_download_reads_back() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("a").join("b");
-        let (p, _) = prompt(true);
-        let _guard = SessionGuard::with_prompt(p);
+        let (prompt_fn, _) = prompt(true);
+        let _guard = SessionGuard::with_prompt(prompt_fn);
         let out = run("fs.mkdir", json!({"path": target})).await;
         assert!(out.ok, "{}", out.error);
         assert_eq!(out.result["dir"], json!(true));
@@ -761,12 +771,12 @@ mod tests {
 
     fn recording_prompt() -> (Prompt, Arc<std::sync::Mutex<Vec<String>>>) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let s = Arc::clone(&seen);
-        let p: Prompt = Arc::new(move |_, req| {
-            s.lock().unwrap().push(req.summary);
+        let seen_handle = Arc::clone(&seen);
+        let prompt_fn: Prompt = Arc::new(move |_, req| {
+            seen_handle.lock().unwrap().push(req.summary);
             Box::pin(async move { Ok(crate::consent::Answer::No) })
         });
-        (p, seen)
+        (prompt_fn, seen)
     }
 
     #[test]
@@ -807,12 +817,12 @@ mod tests {
             "deep\\".repeat(90)
         );
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let s = Arc::clone(&seen);
-        let p: Prompt = Arc::new(move |_, req| {
-            s.lock().unwrap().push((req.summary, req.detail));
+        let seen_handle = Arc::clone(&seen);
+        let prompt_fn: Prompt = Arc::new(move |_, req| {
+            seen_handle.lock().unwrap().push((req.summary, req.detail));
             Box::pin(async move { Ok(crate::consent::Answer::No) })
         });
-        let _guard = SessionGuard::with_prompt(p);
+        let _guard = SessionGuard::with_prompt(prompt_fn);
         run("fs.mkdir", json!({ "path": path })).await;
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
@@ -831,8 +841,8 @@ mod tests {
         let base = dir.path().to_string_lossy().into_owned();
         let sneaky = format!("{base}\\in\u{202E}voice\u{2066}.txt\u{7}");
         let clean = format!("{base}\\invoice.txt");
-        let (p, seen) = recording_prompt();
-        let _guard = SessionGuard::with_prompt(p);
+        let (prompt_fn, seen) = recording_prompt();
+        let _guard = SessionGuard::with_prompt(prompt_fn);
 
         run(
             "fs.upload",
@@ -853,13 +863,16 @@ mod tests {
             seen,
             vec![
                 format!(
-                    "Saves a file from your helper to {clean} on this computer (2 bytes). If a file is already there, it will be replaced."
+                    "Saves a file from your helper to {clean} on this computer (2 bytes). \
+                     If a file is already there, it will be replaced."
                 ),
                 format!(
-                    "Creates the folder {clean} on this computer, along with any missing parent folders."
+                    "Creates the folder {clean} on this computer, \
+                     along with any missing parent folders."
                 ),
                 format!(
-                    "Deletes {clean} from this computer. If this is a folder, everything inside it is deleted too. Handoff can't undo this."
+                    "Deletes {clean} from this computer. If this is a folder, \
+                     everything inside it is deleted too. Handoff can't undo this."
                 ),
             ]
         );
@@ -887,8 +900,8 @@ mod tests {
 
     #[tokio::test]
     async fn write_kinds_refuse_network_paths_before_asking() {
-        let (p, calls) = prompt(true);
-        let _guard = SessionGuard::with_prompt(p);
+        let (prompt_fn, calls) = prompt(true);
+        let _guard = SessionGuard::with_prompt(prompt_fn);
         for path in [
             "\\\\attacker\\share\\x",
             "\\\\?\\C:\\x",
@@ -901,9 +914,9 @@ mod tests {
                 ("fs.delete", json!({})),
                 ("fs.download", json!({})),
             ] {
-                let mut a = extra.as_object().cloned().unwrap();
-                a.insert("path".into(), json!(path));
-                let out = router().dispatch(Ctx::default(), kind, a).await;
+                let mut payload = extra.as_object().cloned().unwrap();
+                payload.insert("path".into(), json!(path));
+                let out = router().dispatch(Ctx::default(), kind, payload).await;
                 assert!(!out.ok, "{kind} {path}");
                 assert!(
                     out.error.contains("network and device paths")

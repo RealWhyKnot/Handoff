@@ -13,13 +13,16 @@ $out = [ordered]@{
 }
 ";
 
-const PRINTERS: &str = r"
+const PRINTERS: &str = concat!(
+    r"
 @@SPOOLER@@
 $out.printers = @()
 if ($spooler -and $spooler.Status -eq 'Running') {
     try {
         $wmi = @{}
-        foreach ($w in @(Get-CimInstance Win32_Printer -ErrorAction SilentlyContinue)) { $wmi[[string]$w.Name] = $w }
+        ",
+    r"foreach ($w in @(Get-CimInstance Win32_Printer -ErrorAction SilentlyContinue)) { ",
+    r"$wmi[[string]$w.Name] = $w }
         $out.printers = @(Get-Printer -ErrorAction Stop | Sort-Object Name | ForEach-Object {
             $w = $wmi[[string]$_.Name]
             [ordered]@{
@@ -44,9 +47,11 @@ if ($spooler -and $spooler.Status -eq 'Running') {
     $out.error = 'The Print Spooler service is not running, so Windows cannot list printers.'
 }
 $out | ConvertTo-Json -Compress -Depth 4
-";
+",
+);
 
-const JOBS_TEMPLATE: &str = r#"
+const JOBS_TEMPLATE: &str = concat!(
+    r#"
 @@SPOOLER@@
 $printer = @@PRINTER@@
 $max = @@MAX@@
@@ -54,7 +59,9 @@ $out.printer = if ($printer) { $printer } else { $null }
 $out.jobs = @()
 if ($spooler -and $spooler.Status -eq 'Running') {
     try {
-        $names = if ($printer) { @((Get-Printer -Name $printer -ErrorAction Stop).Name) } else { @(Get-Printer -ErrorAction Stop | ForEach-Object { $_.Name }) }
+        "#,
+    r#"$names = if ($printer) { @((Get-Printer -Name $printer -ErrorAction Stop).Name) } "#,
+    r#"else { @(Get-Printer -ErrorAction Stop | ForEach-Object { $_.Name }) }
         $jobs = foreach ($n in $names) {
             Get-PrintJob -PrinterName $n -ErrorAction SilentlyContinue | ForEach-Object {
                 [ordered]@{
@@ -63,7 +70,9 @@ if ($spooler -and $spooler.Status -eq 'Running') {
                     document = [string]$_.DocumentName
                     owner = [string]$_.UserName
                     status = [string]$_.JobStatus
-                    submitted_utc = if ($_.SubmittedTime) { $_.SubmittedTime.ToUniversalTime().ToString("o") } else { $null }
+                    "#,
+    r#"submitted_utc = if ($_.SubmittedTime) { "#,
+    r#"$_.SubmittedTime.ToUniversalTime().ToString("o") } else { $null }
                     pages_total = [int]$_.TotalPages
                     pages_printed = [int]$_.PagesPrinted
                     size_bytes = [int64]$_.Size
@@ -80,11 +89,12 @@ if ($spooler -and $spooler.Status -eq 'Running') {
 }
 $out.count = @($out.jobs).Count
 $out | ConvertTo-Json -Compress -Depth 4
-"#;
+"#,
+);
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/print.json"),
         vec![
             ("print.list", printers_handler()),
@@ -128,16 +138,16 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     #[test]
     fn registers_the_print_kinds_with_time_limits() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["print.jobs", "print.list"]);
-        for spec in r.specs() {
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["print.jobs", "print.list"]);
+        for spec in router.specs() {
             assert!(!spec.label.is_empty() && !spec.risky, "{}", spec.kind);
             assert!(
                 spec.default_timeout_ms > 0,

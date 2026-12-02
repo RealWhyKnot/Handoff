@@ -59,9 +59,9 @@ $all = $all | Sort-Object @{Expression='kind'},@{Expression='name'} | Select-Obj
 } | ConvertTo-Json -Compress -Depth 4
 ";
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     for spec in load_specs(include_str!("specs/app.json")) {
-        r.register_spec(spec, handler(app_list));
+        router.register_spec(spec, handler(app_list));
     }
 }
 
@@ -98,16 +98,16 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     #[test]
     fn registers_app_list() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["app.list"]);
-        assert_eq!(r.spec_for("app.list").unwrap().params.len(), 2);
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["app.list"]);
+        assert_eq!(router.spec_for("app.list").unwrap().params.len(), 2);
     }
 
     #[test]

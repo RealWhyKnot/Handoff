@@ -18,7 +18,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use tokio_util::sync::CancellationToken;
 
 pub(super) fn tail_start(
-    f: &mut fs::File,
+    file: &mut fs::File,
     enc: Enc,
     size: u64,
     want: u64,
@@ -37,14 +37,14 @@ pub(super) fn tail_start(
         }
         let from = pos.saturating_sub(crate::util::count_u64(CHUNK)).max(data);
         let len = crate::util::size_usize(pos - from);
-        f.seek(SeekFrom::Start(from))?;
-        f.read_exact(&mut buf[..len])?;
-        let mut i = len;
-        while i >= unit_len {
-            i -= unit_len;
-            let at = from + crate::util::count_u64(i);
+        file.seek(SeekFrom::Start(from))?;
+        file.read_exact(&mut buf[..len])?;
+        let mut index = len;
+        while index >= unit_len {
+            index -= unit_len;
+            let at = from + crate::util::count_u64(index);
             let last = at + unit == end && end == size;
-            if !last && enc.is_char(&buf[i..i + unit_len], b'\n') {
+            if !last && enc.is_char(&buf[index..index + unit_len], b'\n') {
                 found += 1;
                 if found == want {
                     return Ok(Some(at + unit));
@@ -58,31 +58,31 @@ pub(super) fn tail_start(
 
 pub(crate) fn tail(args: &Args, cancel: &CancellationToken) -> CapResult {
     let want = line_count_arg(args);
-    let mut o = open("fs.tail", args)?;
-    let enc = o.enc;
-    let size = o.size;
-    let from = tail_start(&mut o.file, enc, size, want, cancel).map_err(o.io("read"))?;
-    let mut q: VecDeque<(String, bool, usize)> = VecDeque::new();
+    let mut opened = open("fs.tail", args)?;
+    let enc = opened.enc;
+    let size = opened.size;
+    let from = tail_start(&mut opened.file, enc, size, want, cancel).map_err(opened.io("read"))?;
+    let mut queue: VecDeque<(String, bool, usize)> = VecDeque::new();
     let mut bytes = 0usize;
     let mut squeezed = false;
     let mut cancelled = from.is_none();
     if let Some(from) = from {
-        o.seek(from)?;
+        opened.seek(from)?;
         let keep = LINE_SHOW * enc.unit() + 4;
-        let mut rd = LineReader::new(&o.file, enc, cancel);
+        let mut rd = LineReader::new(&opened.file, enc, cancel);
         let mut raw = Vec::new();
-        while let Some(c) = rd.next_line(&mut raw, keep).map_err(o.io("read"))? {
-            let (s, was_cut) = show(&enc.decode(&raw), 0, c);
-            let size = json_len(&s);
+        while let Some(over) = rd.next_line(&mut raw, keep).map_err(opened.io("read"))? {
+            let (shown, was_cut) = show(&enc.decode(&raw), 0, over);
+            let size = json_len(&shown);
             bytes += size;
-            q.push_back((s, was_cut, size));
-            while crate::util::count_u64(q.len()) > want {
-                if let Some((_, _, sz)) = q.pop_front() {
+            queue.push_back((shown, was_cut, size));
+            while crate::util::count_u64(queue.len()) > want {
+                if let Some((_, _, sz)) = queue.pop_front() {
                     bytes -= sz;
                 }
             }
-            while bytes > REPLY_CAP && q.len() > 1 {
-                if let Some((_, _, sz)) = q.pop_front() {
+            while bytes > REPLY_CAP && queue.len() > 1 {
+                if let Some((_, _, sz)) = queue.pop_front() {
                     bytes -= sz;
                     squeezed = true;
                 }
@@ -91,8 +91,8 @@ pub(crate) fn tail(args: &Args, cancel: &CancellationToken) -> CapResult {
         cancelled = rd.cancelled;
     }
 
-    let cut = crate::util::count_u64(q.iter().filter(|l| l.1).count());
-    let lines: Vec<String> = q.into_iter().map(|l| l.0).collect();
+    let cut = crate::util::count_u64(queue.iter().filter(|item| item.1).count());
+    let lines: Vec<String> = queue.into_iter().map(|item| item.0).collect();
     let mut notes: Vec<String> = Vec::new();
     if cancelled {
         notes.push(CANCELLED.to_string());
@@ -106,12 +106,12 @@ pub(crate) fn tail(args: &Args, cancel: &CancellationToken) -> CapResult {
     if cut > 0 {
         notes.push(cut_note(cut));
     }
-    let mut m = o.base("tail");
-    m.insert("line_count".into(), json!(lines.len()));
-    m.insert("lines".into(), json!(lines));
-    m.insert("truncated".into(), json!(!notes.is_empty()));
+    let mut reply = opened.base("tail");
+    reply.insert("line_count".into(), json!(lines.len()));
+    reply.insert("lines".into(), json!(lines));
+    reply.insert("truncated".into(), json!(!notes.is_empty()));
     if !notes.is_empty() {
-        m.insert("note".into(), json!(notes.join("; ")));
+        reply.insert("note".into(), json!(notes.join("; ")));
     }
-    Ok(Value::Object(m))
+    Ok(Value::Object(reply))
 }

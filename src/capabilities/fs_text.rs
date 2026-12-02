@@ -22,27 +22,27 @@ use super::consent::require_risk_consent_showing;
 
 const WRITE_CAP: usize = 1 << 20;
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     let specs: Vec<Spec> = serde_json::from_str(include_str!("specs/fs_text.json"))
         .expect("embedded capability specs are valid JSON");
     for spec in specs {
-        r.register_spec(
+        router.register_spec(
             spec,
             handler(|ctx, args| async move {
-                let prep = fs_write_prepare(&args)?;
+                let prepared = fs_write_prepare(&args)?;
                 require_risk_consent_showing(
                     &ctx,
                     "fs.write",
                     &format!(
                         "Writes {} bytes of text to {} on this computer.",
-                        prep.content_len,
-                        shown_path(&prep.path)
+                        prepared.content_len,
+                        shown_path(&prepared.path)
                     ),
-                    path_detail(&prep.path),
+                    path_detail(&prepared.path),
                 )
                 .await?;
-                guard_write_path("fs.write", &prep.path)?;
-                run_blocking(move || fs_write_commit(&prep)).await
+                guard_write_path("fs.write", &prepared.path)?;
+                run_blocking(move || fs_write_commit(&prepared)).await
             }),
         );
     }
@@ -86,64 +86,68 @@ fn fs_write_prepare(args: &Args) -> Result<Prep, crate::dispatch::HandlerError> 
     })
 }
 
-fn fs_write_commit(p: &Prep) -> CapResult {
-    let lf = p.content.replace("\r\n", "\n");
-    let body = if p.newline == "crlf" {
+fn fs_write_commit(prepared: &Prep) -> CapResult {
+    let lf = prepared.content.replace("\r\n", "\n");
+    let body = if prepared.newline == "crlf" {
         lf.replace('\n', "\r\n")
     } else {
         lf
     };
 
     let mut data = body.into_bytes();
-    if p.encoding == "ascii"
-        && let Some(i) = data.iter().position(|b| *b > 0x7f)
+    if prepared.encoding == "ascii"
+        && let Some(index) = data.iter().position(|byte| *byte > 0x7f)
     {
-        return Err(err(format!("fs.write: content is not ascii at byte {i}")));
-    }
-
-    let existed = fs::metadata(&p.path).is_ok();
-    if existed && !p.overwrite && !p.append {
         return Err(err(format!(
-            "fs.write: {} already exists (pass overwrite=true or append=true)",
-            p.path
+            "fs.write: content is not ascii at byte {index}"
         )));
     }
 
-    if p.encoding == "utf8bom" && !(p.append && existed) {
+    let existed = fs::metadata(&prepared.path).is_ok();
+    if existed && !prepared.overwrite && !prepared.append {
+        return Err(err(format!(
+            "fs.write: {} already exists (pass overwrite=true or append=true)",
+            prepared.path
+        )));
+    }
+
+    if prepared.encoding == "utf8bom" && !(prepared.append && existed) {
         let mut with_bom = vec![0xEF, 0xBB, 0xBF];
         with_bom.append(&mut data);
         data = with_bom;
     }
 
-    if let Some(parent) = std::path::Path::new(&p.path).parent() {
+    if let Some(parent) = std::path::Path::new(&prepared.path).parent() {
         let parent = parent.to_string_lossy().into_owned();
         if !parent.is_empty() {
             mkdir_all(&parent)?;
         }
     }
 
-    if p.append {
-        let mut f = fs::OpenOptions::new()
+    if prepared.append {
+        let mut file = fs::OpenOptions::new()
             .append(true)
             .create(true)
-            .open(&p.path)
-            .map_err(|e| path_err("open", &p.path, &e))?;
-        f.write_all(&data)
-            .map_err(|e| path_err("write", &p.path, &e))?;
+            .open(&prepared.path)
+            .map_err(|io_err| path_err("open", &prepared.path, &io_err))?;
+        file.write_all(&data)
+            .map_err(|io_err| path_err("write", &prepared.path, &io_err))?;
     } else {
-        fs::write(&p.path, &data).map_err(|e| path_err("open", &p.path, &e))?;
+        fs::write(&prepared.path, &data)
+            .map_err(|io_err| path_err("open", &prepared.path, &io_err))?;
     }
 
-    let info = fs::metadata(&p.path).map_err(|e| path_err("GetFileAttributesEx", &p.path, &e))?;
+    let info = fs::metadata(&prepared.path)
+        .map_err(|io_err| path_err("GetFileAttributesEx", &prepared.path, &io_err))?;
     Ok(json!({
-        "path": p.path,
+        "path": prepared.path,
         "size": info.len(),
         "written": data.len(),
         "sha256": hex(&Sha256::digest(&data)),
         "created": !existed,
-        "appended": p.append,
-        "encoding": p.encoding,
-        "newline": p.newline,
+        "appended": prepared.append,
+        "encoding": prepared.encoding,
+        "newline": prepared.newline,
     }))
 }
 
@@ -156,8 +160,8 @@ mod tests {
     use serde_json::Value;
     use std::sync::Arc;
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     fn allow() -> Prompt {
@@ -168,18 +172,20 @@ mod tests {
         Arc::new(|_, _| Box::pin(async { Ok(crate::consent::Answer::No) }))
     }
 
-    async fn run(v: Value) -> crate::dispatch::Outcome {
-        let mut r = Router::new();
-        register(&mut r);
-        r.dispatch(Ctx::default(), "fs.write", args(v)).await
+    async fn run(value: Value) -> crate::dispatch::Outcome {
+        let mut router = Router::new();
+        register(&mut router);
+        router
+            .dispatch(Ctx::default(), "fs.write", args(value))
+            .await
     }
 
     #[test]
     fn registers_fs_write_as_risky() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["fs.write"]);
-        assert!(r.spec_for("fs.write").unwrap().risky);
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["fs.write"]);
+        assert!(router.spec_for("fs.write").unwrap().risky);
     }
 
     #[tokio::test]
@@ -225,7 +231,14 @@ mod tests {
         assert_eq!(fs::read(&bom).unwrap(), b"\xEF\xBB\xBFx");
         assert_eq!(out.result["written"], json!(4));
 
-        let appended = run(json!({"path": bom, "content": "y", "encoding": "utf8bom", "newline": "lf", "append": true})).await;
+        let appended = run(json!({
+            "path": bom,
+            "content": "y",
+            "encoding": "utf8bom",
+            "newline": "lf",
+            "append": true
+        }))
+        .await;
         assert!(appended.ok, "{}", appended.error);
         assert_eq!(fs::read(&bom).unwrap(), b"\xEF\xBB\xBFxy");
 

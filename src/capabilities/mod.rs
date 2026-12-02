@@ -54,58 +54,58 @@ use crate::relay::Bridge;
 pub use consent::{deny_all_risky, ledger};
 pub use tunnel::{enqueue_tunnel_frame, is_tunnel_frame_kind};
 
-pub fn register_all(r: &mut Router, bridge: Option<Bridge>) {
+pub fn register_all(router: &mut Router, bridge: Option<Bridge>) {
     consent::reset_risk_consent();
-    sys::register(r);
-    hw::register(r);
-    storage::register(r);
-    net::register(r);
-    net_shares::register(r);
-    net_diag::register(r);
-    net_probes::register(r);
-    net_curl::register(r);
-    proc::register(r);
-    evt::register(r);
-    drv::register(r);
-    print::register(r);
-    fs::register(r);
-    fs_write::register(r);
-    fs_text::register(r);
-    net_resolve::register(r);
-    screenshot::register(r);
-    reg::register(r);
-    task::register(r);
-    sec::register(r);
-    app::register(r);
-    startup::register(r);
-    pico::register(r);
-    ps::register(r);
-    tunnel::register(r, bridge);
-    register_control(r);
+    sys::register(router);
+    hw::register(router);
+    storage::register(router);
+    net::register(router);
+    net_shares::register(router);
+    net_diag::register(router);
+    net_probes::register(router);
+    net_curl::register(router);
+    proc::register(router);
+    evt::register(router);
+    drv::register(router);
+    print::register(router);
+    fs::register(router);
+    fs_write::register(router);
+    fs_text::register(router);
+    net_resolve::register(router);
+    screenshot::register(router);
+    reg::register(router);
+    task::register(router);
+    sec::register(router);
+    app::register(router);
+    startup::register(router);
+    pico::register(router);
+    ps::register(router);
+    tunnel::register(router, bridge);
+    register_control(router);
 }
 
-pub(crate) fn register_specs(r: &mut Router, json: &str, handlers: Vec<(&str, Handler)>) {
+pub(crate) fn register_specs(router: &mut Router, json: &str, handlers: Vec<(&str, Handler)>) {
     let mut specs = proc::load_specs(json);
-    for (kind, h) in handlers {
-        let i = specs
+    for (kind, handler_fn) in handlers {
+        let index = specs
             .iter()
-            .position(|s| s.kind == kind)
+            .position(|spec| spec.kind == kind)
             .unwrap_or_else(|| panic!("no spec for {kind}"));
-        let spec = specs.swap_remove(i);
-        let h = match spec.default_timeout_ms {
-            0 => h,
-            ms => with_time_limit(&spec.kind, ms, h),
+        let spec = specs.swap_remove(index);
+        let wrapped = match spec.default_timeout_ms {
+            0 => handler_fn,
+            ms => with_time_limit(&spec.kind, ms, handler_fn),
         };
-        r.register_spec(spec, h);
+        router.register_spec(spec, wrapped);
     }
-    let orphans: Vec<&str> = specs.iter().map(|s| s.kind.as_str()).collect();
+    let orphans: Vec<&str> = specs.iter().map(|spec| spec.kind.as_str()).collect();
     assert!(orphans.is_empty(), "specs with no handler: {orphans:?}");
 }
 
-pub(crate) fn with_time_limit(kind: &str, ms: u32, h: Handler) -> Handler {
+pub(crate) fn with_time_limit(kind: &str, ms: u32, handler_fn: Handler) -> Handler {
     let kind = kind.to_string();
     handler(move |ctx: Ctx, args| {
-        let h = std::sync::Arc::clone(&h);
+        let handler_fn = std::sync::Arc::clone(&handler_fn);
         let kind = kind.clone();
         async move {
             let child = ctx.cancel.child_token();
@@ -113,8 +113,11 @@ pub(crate) fn with_time_limit(kind: &str, ms: u32, h: Handler) -> Handler {
                 cancel: child.clone(),
                 ..ctx
             };
-            if let Ok(result) =
-                tokio::time::timeout(Duration::from_millis(u64::from(ms)), h(inner, args)).await
+            if let Ok(result) = tokio::time::timeout(
+                Duration::from_millis(u64::from(ms)),
+                handler_fn(inner, args),
+            )
+            .await
             {
                 result
             } else {
@@ -128,8 +131,8 @@ pub(crate) fn with_time_limit(kind: &str, ms: u32, h: Handler) -> Handler {
     })
 }
 
-pub fn register_control(r: &mut Router) {
-    r.register_spec(
+pub fn register_control(router: &mut Router) {
+    router.register_spec(
         Spec {
             kind: "control.cancel".into(),
             label: "Cancel command".into(),
@@ -157,13 +160,13 @@ mod tests {
     use serde_json::{Value, json};
 
     fn spec_router() -> Router {
-        let mut r = Router::new();
-        register_all(&mut r, None);
-        r
+        let mut router = Router::new();
+        register_all(&mut router, None);
+        router
     }
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     #[tokio::test]
@@ -171,9 +174,9 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(
             None::<tokio_util::sync::CancellationToken>,
         ));
-        let s = std::sync::Arc::clone(&seen);
+        let recorded = std::sync::Arc::clone(&seen);
         let slow = handler(move |ctx: Ctx, _args| {
-            *s.lock().unwrap() = Some(ctx.cancel);
+            *recorded.lock().unwrap() = Some(ctx.cancel);
             async move {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 Ok(json!("late"))
@@ -194,7 +197,7 @@ mod tests {
     #[test]
     fn new_read_only_kinds_carry_time_limits() {
         let _guard = SessionGuard::new();
-        let r = spec_router();
+        let router = spec_router();
         for kind in [
             "print.list",
             "print.jobs",
@@ -206,7 +209,7 @@ mod tests {
             "sys.time-sync",
             "hw.disk-health",
         ] {
-            let spec = r
+            let spec = router
                 .spec_for(kind)
                 .unwrap_or_else(|| panic!("{kind} is not registered"));
             assert!(!spec.risky, "{kind}");
@@ -223,67 +226,73 @@ mod tests {
         for spec in spec_router().specs() {
             assert!(!spec.kind.is_empty(), "a spec was registered with no kind");
             let mut seen = std::collections::BTreeSet::new();
-            for p in &spec.params {
-                assert!(!p.name.is_empty(), "{}: a param has no name", spec.kind);
+            for parameter in &spec.params {
                 assert!(
-                    seen.insert(p.name.clone()),
+                    !parameter.name.is_empty(),
+                    "{}: a param has no name",
+                    spec.kind
+                );
+                assert!(
+                    seen.insert(parameter.name.clone()),
                     "{}: duplicate param {}",
                     spec.kind,
-                    p.name
+                    parameter.name
                 );
-                for alias in &p.aliases {
+                for alias in &parameter.aliases {
                     assert!(
                         seen.insert(alias.clone()),
                         "{}: alias {alias} collides with another param",
                         spec.kind
                     );
                 }
-                if p.kind == ParamType::Enum {
+                if parameter.kind == ParamType::Enum {
                     assert!(
-                        !p.enum_values.is_empty(),
+                        !parameter.enum_values.is_empty(),
                         "{}: param {} is an enum with no values",
                         spec.kind,
-                        p.name
+                        parameter.name
                     );
                 }
                 assert!(
-                    !(p.required && p.default.is_some()),
+                    !(parameter.required && parameter.default.is_some()),
                     "{}: param {} is required and also has a default",
                     spec.kind,
-                    p.name
+                    parameter.name
                 );
-                if let (Some(min), Some(max)) = (p.min, p.max) {
+                if let (Some(min), Some(max)) = (parameter.min, parameter.max) {
                     assert!(
                         min <= max,
                         "{}: param {} has min above max",
                         spec.kind,
-                        p.name
+                        parameter.name
                     );
                 }
-                if let Some(n) = p.default.as_ref().and_then(Value::as_i64) {
-                    if let Some(min) = p.min {
+                if let Some(number) = parameter.default.as_ref().and_then(Value::as_i64) {
+                    if let Some(min) = parameter.min {
                         assert!(
-                            n >= min,
+                            number >= min,
                             "{}: param {} default below min",
                             spec.kind,
-                            p.name
+                            parameter.name
                         );
                     }
-                    if let Some(max) = p.max {
+                    if let Some(max) = parameter.max {
                         assert!(
-                            n <= max,
+                            number <= max,
                             "{}: param {} default above max",
                             spec.kind,
-                            p.name
+                            parameter.name
                         );
                     }
                 }
-                if let (Some(Value::String(s)), ParamType::Enum) = (&p.default, p.kind) {
+                if let (Some(Value::String(text)), ParamType::Enum) =
+                    (&parameter.default, parameter.kind)
+                {
                     assert!(
-                        p.enum_values.contains(s),
-                        "{}: param {} default {s} is not one of its enum values",
+                        parameter.enum_values.contains(text),
+                        "{}: param {} default {text} is not one of its enum values",
                         spec.kind,
-                        p.name
+                        parameter.name
                     );
                 }
             }
@@ -293,15 +302,15 @@ mod tests {
     #[test]
     fn every_spec_is_advertised_for_every_kind() {
         let _guard = SessionGuard::new();
-        let r = spec_router();
-        assert_eq!(r.specs().len(), r.kinds().len());
+        let router = spec_router();
+        assert_eq!(router.specs().len(), router.kinds().len());
     }
 
     #[test]
     fn legacy_pagination_names_still_reach_handlers() {
         let _guard = SessionGuard::new();
-        let r = spec_router();
-        let spec = r.spec_for("app.list").expect("app.list is registered");
+        let router = spec_router();
+        let spec = router.spec_for("app.list").expect("app.list is registered");
         let bound = spec.bind(&args(json!({"max_results": 42}))).unwrap();
         assert_eq!(bound.args["limit"], json!(42));
         assert_eq!(bound.ignored, Vec::<String>::new());
@@ -310,16 +319,16 @@ mod tests {
     #[test]
     fn gated_kinds_and_risky_specs_agree() {
         let _guard = SessionGuard::new();
-        let r = spec_router();
+        let router = spec_router();
         for (kind, _) in crate::consent::GATED_KINDS {
-            if let Some(spec) = r.spec_for(kind) {
+            if let Some(spec) = router.spec_for(kind) {
                 assert!(
                     spec.risky,
                     "{kind} asks for consent but is not marked risky"
                 );
             }
         }
-        for spec in r.specs() {
+        for spec in router.specs() {
             if spec.risky {
                 assert!(
                     crate::consent::category_for(&spec.kind).is_some(),
@@ -341,8 +350,8 @@ mod tests {
     #[test]
     fn enum_params_reject_values_outside_their_set() {
         let _guard = SessionGuard::new();
-        let r = spec_router();
-        let spec = r
+        let router = spec_router();
+        let spec = router
             .spec_for("svc.control")
             .expect("svc.control is registered");
         let err = spec
@@ -357,8 +366,8 @@ mod tests {
     #[tokio::test]
     async fn spec_binding_runs_before_the_handler() {
         let _guard = SessionGuard::new();
-        let r = spec_router();
-        let out = r
+        let router = spec_router();
+        let out = router
             .dispatch(
                 Ctx::default(),
                 "proc.kill",
@@ -375,7 +384,7 @@ mod tests {
     #[test]
     fn new_kinds_are_registered_and_discoverable() {
         let _guard = SessionGuard::new();
-        let r = spec_router();
+        let router = spec_router();
         for kind in [
             "fs.write",
             "fs.grep",
@@ -384,7 +393,7 @@ mod tests {
             "sys.screenshot",
             "control.cancel",
         ] {
-            assert!(r.spec_for(kind).is_some(), "{kind} is not registered");
+            assert!(router.spec_for(kind).is_some(), "{kind} is not registered");
         }
     }
 
@@ -393,10 +402,10 @@ mod tests {
         let _guard = SessionGuard::new();
         let go: Value =
             serde_json::from_str(include_str!("../../tests/fixtures/go-hello.json")).unwrap();
-        let r = spec_router();
-        assert_eq!(json!(r.kinds()), go["capabilities"]);
+        let router = spec_router();
+        assert_eq!(json!(router.kinds()), go["capabilities"]);
         assert_eq!(
-            serde_json::to_value(r.specs()).unwrap(),
+            serde_json::to_value(router.specs()).unwrap(),
             go["command_specs"]
         );
     }
@@ -404,8 +413,8 @@ mod tests {
     #[tokio::test]
     async fn control_cancel_is_advertised_but_not_dispatchable() {
         let _guard = SessionGuard::new();
-        let r = spec_router();
-        let out = r
+        let router = spec_router();
+        let out = router
             .dispatch(
                 Ctx::default(),
                 "control.cancel",

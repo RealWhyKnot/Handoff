@@ -20,9 +20,9 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_VIA: usize = 5;
 const USER_AGENT_VALUE: &str = "Handoff/0.1 (+https://github.com/RealWhyKnot/Handoff)";
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/net_curl.json"),
         vec![("net.curl", handler(net_curl))],
     );
@@ -31,31 +31,31 @@ pub fn register(r: &mut Router) {
 #[must_use]
 pub fn is_public_unicast(ip: IpAddr) -> bool {
     match go_ip(ip) {
-        IpAddr::V4(a) => {
-            let o = a.octets();
-            if o[0] == 127
-                || (o[0] == 169 && o[1] == 254)
-                || (o[0] == 224 && o[1] == 0 && o[2] == 0)
-                || (o[0] & 0xf0) == 224
-                || a.is_unspecified()
-                || o[0] == 10
-                || (o[0] == 172 && o[1] & 0xf0 == 16)
-                || (o[0] == 192 && o[1] == 168)
+        IpAddr::V4(address) => {
+            let octets = address.octets();
+            if octets[0] == 127
+                || (octets[0] == 169 && octets[1] == 254)
+                || (octets[0] == 224 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] & 0xf0) == 224
+                || address.is_unspecified()
+                || octets[0] == 10
+                || (octets[0] == 172 && octets[1] & 0xf0 == 16)
+                || (octets[0] == 192 && octets[1] == 168)
             {
                 return false;
             }
-            if o[0] == 100 && o[1] & 0xc0 == 64 {
+            if octets[0] == 100 && octets[1] & 0xc0 == 64 {
                 return false;
             }
             true
         }
-        IpAddr::V6(a) => {
-            let o = a.octets();
-            !(a.is_loopback()
-                || a.is_unspecified()
-                || (a.segments()[0] & 0xffc0) == 0xfe80
-                || o[0] == 0xff
-                || (o[0] & 0xfe) == 0xfc)
+        IpAddr::V6(address) => {
+            let octets = address.octets();
+            !(address.is_loopback()
+                || address.is_unspecified()
+                || (address.segments()[0] & 0xffc0) == 0xfe80
+                || octets[0] == 0xff
+                || (octets[0] & 0xfe) == 0xfc)
         }
     }
 }
@@ -131,13 +131,13 @@ fn go_status_text(code: u16) -> &'static str {
 fn canonical_header_key(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut upper = true;
-    for c in name.chars() {
+    for character in name.chars() {
         if upper {
-            out.push(c.to_ascii_uppercase());
+            out.push(character.to_ascii_uppercase());
         } else {
-            out.push(c.to_ascii_lowercase());
+            out.push(character.to_ascii_lowercase());
         }
-        upper = c == '-';
+        upper = character == '-';
     }
     out
 }
@@ -156,7 +156,7 @@ fn header_map(headers: &HeaderMap) -> Map<String, Value> {
         let joined = headers
             .get_all(name)
             .iter()
-            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
             .collect::<Vec<_>>()
             .join(", ");
         seen.push(key.clone());
@@ -166,29 +166,29 @@ fn header_map(headers: &HeaderMap) -> Map<String, Value> {
 }
 
 fn parse_go_url(raw: &str) -> Result<Url, String> {
-    let bad = |msg: &str| format!("net.curl: bad url: parse {}: {msg}", go_quote(raw));
+    let bad = |message: &str| format!("net.curl: bad url: parse {}: {message}", go_quote(raw));
     if raw
         .chars()
-        .any(|c| u32::from(c) < 0x20 || u32::from(c) == 0x7f)
+        .any(|character| u32::from(character) < 0x20 || u32::from(character) == 0x7f)
     {
         return Err(bad("net/url: invalid control character in URL"));
     }
     let mut scheme = String::new();
-    for (i, c) in raw.char_indices() {
-        if c.is_ascii_alphabetic() {
+    for (index, character) in raw.char_indices() {
+        if character.is_ascii_alphabetic() {
             continue;
         }
-        if c.is_ascii_digit() || c == '+' || c == '-' || c == '.' {
-            if i == 0 {
+        if character.is_ascii_digit() || character == '+' || character == '-' || character == '.' {
+            if index == 0 {
                 break;
             }
             continue;
         }
-        if c == ':' {
-            if i == 0 {
+        if character == ':' {
+            if index == 0 {
                 return Err(bad("missing protocol scheme"));
             }
-            scheme = raw[..i].to_lowercase();
+            scheme = raw[..index].to_lowercase();
         }
         break;
     }
@@ -199,33 +199,33 @@ fn parse_go_url(raw: &str) -> Result<Url, String> {
         ));
     }
     match Url::parse(raw) {
-        Ok(u) => Ok(u),
+        Ok(parsed) => Ok(parsed),
         Err(url::ParseError::EmptyHost) => Err(format!(
             "net.curl: resolve {}: lookup : no such host",
             go_quote("")
         )),
-        Err(e) => Err(bad(&e.to_string())),
+        Err(err) => Err(bad(&err.to_string())),
     }
 }
 
-fn hostname(u: &Url) -> String {
-    match u.host() {
-        Some(Host::Domain(d)) => d.to_string(),
-        Some(Host::Ipv4(a)) => a.to_string(),
-        Some(Host::Ipv6(a)) => a.to_string(),
+fn hostname(url: &Url) -> String {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain.to_string(),
+        Some(Host::Ipv4(address)) => address.to_string(),
+        Some(Host::Ipv6(address)) => address.to_string(),
         None => String::new(),
     }
 }
 
-fn shown_url(u: &Url, first_raw: Option<&str>) -> String {
-    if u.password().is_some() {
-        let mut masked = u.clone();
+fn shown_url(url: &Url, first_raw: Option<&str>) -> String {
+    if url.password().is_some() {
+        let mut masked = url.clone();
         let _ = masked.set_password(Some("***"));
         return masked.to_string();
     }
     match first_raw {
         Some(raw) => raw.to_string(),
-        None => u.to_string(),
+        None => url.to_string(),
     }
 }
 
@@ -233,12 +233,12 @@ fn error_chain(err: &reqwest::Error) -> String {
     let mut text = err.to_string();
     let mut source = std::error::Error::source(err);
     while let Some(inner) = source {
-        let s = inner.to_string();
-        let s = match s.rfind(" (os error ") {
-            Some(i) => s[..i].to_string(),
-            None => s,
+        let part = inner.to_string();
+        let part = match part.rfind(" (os error ") {
+            Some(index) => part[..index].to_string(),
+            None => part,
         };
-        text = format!("{text}: {s}");
+        text = format!("{text}: {part}");
         source = inner.source();
     }
     text
@@ -262,9 +262,9 @@ async fn guard_lookup(
         .await
         .map_err(GuardError::Lookup)?;
     if !allow_private {
-        for a in &addrs {
-            if !is_public_unicast(*a) {
-                return Err(GuardError::Private(go_ip(*a).to_string()));
+        for address in &addrs {
+            if !is_public_unicast(*address) {
+                return Err(GuardError::Private(go_ip(*address).to_string()));
             }
         }
     }
@@ -285,7 +285,7 @@ fn build_client(host: &str, addrs: &[IpAddr], port: u16) -> Result<reqwest::Clie
     }
     builder
         .build()
-        .map_err(|e| format!("build the HTTP client: {e}"))
+        .map_err(|err| format!("build the HTTP client: {err}"))
 }
 
 fn is_redirect(code: u16) -> bool {
@@ -300,8 +300,8 @@ async fn first_lookup(
     guard_lookup(cancel, host, None, allow_private)
         .await
         .map_err(|err| match err {
-            GuardError::Lookup(e) => {
-                HandlerError::plain(format!("net.curl: resolve {}: {e}", go_quote(host)))
+            GuardError::Lookup(message) => {
+                HandlerError::plain(format!("net.curl: resolve {}: {message}", go_quote(host)))
             }
             GuardError::Private(ip) => HandlerError::plain(format!(
                 "net.curl: refusing private/loopback destination {ip}"
@@ -324,10 +324,10 @@ fn referer_for(cur: &Url, next: &Url) -> Option<String> {
     if cur.scheme() == "https" && next.scheme() == "http" {
         return None;
     }
-    let mut r = cur.clone();
-    let _ = r.set_username("");
-    let _ = r.set_password(None);
-    Some(r.to_string())
+    let mut cleaned = cur.clone();
+    let _ = cleaned.set_username("");
+    let _ = cleaned.set_password(None);
+    Some(cleaned.to_string())
 }
 
 async fn read_body(
@@ -339,11 +339,11 @@ async fn read_body(
     loop {
         let chunk = tokio::select! {
             () = cancel.cancelled() => break,
-            r = tokio::time::timeout_at(deadline, resp.chunk()) => r,
+            result = tokio::time::timeout_at(deadline, resp.chunk()) => result,
         };
         match chunk {
-            Ok(Ok(Some(c))) => {
-                body.extend_from_slice(&c);
+            Ok(Ok(Some(bytes))) => {
+                body.extend_from_slice(&bytes);
                 if body.len() > BODY_CAP {
                     break;
                 }
@@ -381,20 +381,21 @@ pub async fn run_curl(
 
     let mut resp = loop {
         let shown = shown_url(&cur, if first { Some(url_str) } else { None });
-        let fail = |msg: String| HandlerError::plain(format!("{op} {}: {msg}", go_quote(&shown)));
+        let fail =
+            |message: String| HandlerError::plain(format!("{op} {}: {message}", go_quote(&shown)));
         let cur_host = hostname(&cur);
         let port = cur.port_or_known_default().unwrap_or(80);
         let client = build_client(&cur_host, &addrs, port).map_err(fail)?;
         let mut req = client
             .request(http_method.clone(), cur.clone())
             .header(USER_AGENT, USER_AGENT_VALUE);
-        if let Some(r) = &referer {
-            req = req.header(REFERER, r.as_str());
+        if let Some(referer_url) = &referer {
+            req = req.header(REFERER, referer_url.as_str());
         }
         hops += 1;
         let sent = tokio::select! {
             () = cancel.cancelled() => return Err(fail("context canceled".to_string())),
-            r = tokio::time::timeout_at(deadline, req.send()) => r,
+            result = tokio::time::timeout_at(deadline, req.send()) => result,
         };
         let resp =
             match sent {
@@ -402,24 +403,24 @@ pub async fn run_curl(
                     "context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
                         .to_string(),
                 )),
-                Ok(Err(e)) => return Err(fail(error_chain(&e))),
-                Ok(Ok(r)) => r,
+                Ok(Err(err)) => return Err(fail(error_chain(&err))),
+                Ok(Ok(reply)) => reply,
             };
 
         let code = resp.status().as_u16();
         let loc = resp
             .headers()
             .get(LOCATION)
-            .map_or_default(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+            .map_or_default(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
         if !is_redirect(code) || loc.is_empty() {
             break resp;
         }
 
         let next = match cur.join(&loc) {
-            Ok(u) => u,
-            Err(e) => {
+            Ok(parsed) => parsed,
+            Err(err) => {
                 return Err(fail(format!(
-                    "failed to parse Location header {}: {e}",
+                    "failed to parse Location header {}: {err}",
                     go_quote(&loc)
                 )));
             }
@@ -429,8 +430,8 @@ pub async fn run_curl(
         }
         let next_host = hostname(&next);
         match guard_lookup(cancel, &next_host, Some(deadline), allow_private).await {
-            Ok(a) => addrs = a,
-            Err(GuardError::Lookup(e)) => return Err(fail(e)),
+            Ok(resolved) => addrs = resolved,
+            Err(GuardError::Lookup(message)) => return Err(fail(message)),
             Err(GuardError::Private(ip)) => {
                 return Err(fail(format!("redirect to private dest {ip}")));
             }
@@ -472,8 +473,8 @@ async fn net_curl(ctx: Ctx, args: Args) -> CapResult {
     let url_str = arg_string(&args, "url").unwrap_or_default();
     let mut method = "GET".to_string();
     if args.contains_key("method") {
-        if let Some(m) = arg_string(&args, "method") {
-            method = m;
+        if let Some(value) = arg_string(&args, "method") {
+            method = value;
         }
         method = method.to_uppercase();
     }
@@ -497,12 +498,66 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
-    fn ip(s: &str) -> IpAddr {
-        s.parse().unwrap()
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    fn serve_reply(path: &str, method: &str, referer: &str, user_agent: &str) -> Vec<u8> {
+        match path {
+            "/small" => b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                          X-Multi: 1\r\nX-Multi: 2\r\nContent-Length: 5\r\n\
+                          Connection: close\r\n\r\nhello"
+                .to_vec(),
+            "/big" => {
+                let mut bytes = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    BODY_CAP + 5000
+                )
+                .into_bytes();
+                bytes.extend(std::iter::repeat_n(b'a', BODY_CAP + 5000));
+                bytes
+            }
+            "/exact" => {
+                let mut bytes = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {BODY_CAP}\r\n\
+                     Connection: close\r\n\r\n"
+                )
+                .into_bytes();
+                bytes.extend(std::iter::repeat_n(b'b', BODY_CAP));
+                bytes
+            }
+            "/loop" => b"HTTP/1.1 302 Found\r\nLocation: /loop\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            "/to-small" => b"HTTP/1.1 301 Moved Permanently\r\nLocation: /small\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            "/no-location" => b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\
+                                Connection: close\r\n\r\n"
+                .to_vec(),
+            "/echo" => {
+                let body = format!("{method}|{referer}|{user_agent}");
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            }
+            "/to-echo" => b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /echo\r\n\
+                            Content-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            "/to-ftp" => b"HTTP/1.1 302 Found\r\nLocation: ftp://127.0.0.1/x\r\n\
+                           Content-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
+                   Connection: close\r\n\r\n"
+                .to_vec(),
+        }
     }
 
     async fn serve() -> (u16, Arc<AtomicUsize>) {
@@ -519,10 +574,10 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 1024];
-                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
                         match sock.read(&mut tmp).await {
                             Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            Ok(bytes_read) => buf.extend_from_slice(&tmp[..bytes_read]),
                         }
                     }
                     let text = String::from_utf8_lossy(&buf).into_owned();
@@ -532,67 +587,39 @@ mod tests {
                     let method = parts.next().unwrap_or("").to_string();
                     let path = parts.next().unwrap_or("").to_string();
                     let referer = lines
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
                                 .strip_prefix("referer: ")
-                                .map(|_| l[9..].to_string())
+                                .map(|_| line[9..].to_string())
                         })
                         .unwrap_or_default();
-                    let ua = text
+                    let user_agent = text
                         .split("\r\n")
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
                                 .strip_prefix("user-agent: ")
-                                .map(|_| l[12..].to_string())
+                                .map(|_| line[12..].to_string())
                         })
                         .unwrap_or_default();
-                    let resp: Vec<u8> = match path.as_str() {
-                        "/small" => b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Multi: 1\r\nX-Multi: 2\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec(),
-                        "/big" => {
-                            let mut v = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                BODY_CAP + 5000
-                            )
-                            .into_bytes();
-                            v.extend(std::iter::repeat_n(b'a', BODY_CAP + 5000));
-                            v
-                        }
-                        "/exact" => {
-                            let mut v = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {BODY_CAP}\r\nConnection: close\r\n\r\n"
-                            )
-                            .into_bytes();
-                            v.extend(std::iter::repeat_n(b'b', BODY_CAP));
-                            v
-                        }
-                        "/loop" => b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-                        "/to-small" => b"HTTP/1.1 301 Moved Permanently\r\nLocation: /small\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-                        "/no-location" => b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-                        "/echo" => {
-                            let body = format!("{method}|{referer}|{ua}");
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                            .into_bytes()
-                        }
-                        "/to-echo" => b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-                        "/to-ftp" => b"HTTP/1.1 302 Found\r\nLocation: ftp://127.0.0.1/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    match path.as_str() {
                         "/stall-headers" => {
                             tokio::time::sleep(Duration::from_secs(30)).await;
-                            return;
                         }
                         "/stall-body" => {
                             let _ = sock
-                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial")
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\
+                                      Connection: close\r\n\r\npartial",
+                                )
                                 .await;
                             tokio::time::sleep(Duration::from_secs(30)).await;
-                            return;
                         }
-                        _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-                    };
-                    let _ = sock.write_all(&resp).await;
-                    let _ = sock.shutdown().await;
+                        _ => {
+                            let reply = serve_reply(&path, &method, &referer, &user_agent);
+                            let _ = sock.write_all(&reply).await;
+                            let _ = sock.shutdown().await;
+                        }
+                    }
                 });
             }
         });
@@ -610,17 +637,17 @@ mod tests {
         .await
     }
 
-    fn body_of(v: &Value) -> Vec<u8> {
+    fn body_of(value: &Value) -> Vec<u8> {
         base64::engine::general_purpose::STANDARD
-            .decode(v["body_base64"].as_str().unwrap())
+            .decode(value["body_base64"].as_str().unwrap())
             .unwrap()
     }
 
     #[test]
     fn registers_net_curl() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["net.curl"]);
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["net.curl"]);
     }
 
     #[test]
@@ -670,8 +697,8 @@ mod tests {
 
     #[tokio::test]
     async fn validates_method_url_and_scheme() {
-        let mut r = Router::new();
-        register(&mut r);
+        let mut router = Router::new();
+        register(&mut router);
         let cases = [
             (
                 json!({"url": "http://1.1.1.1", "method": "post"}),
@@ -691,21 +718,21 @@ mod tests {
                 "net.curl: scheme must be http or https (got \"file\")",
             ),
         ];
-        for (a, want) in cases {
-            let out = r
-                .dispatch(Ctx::default(), "net.curl", args(a.clone()))
+        for (input, want) in cases {
+            let out = router
+                .dispatch(Ctx::default(), "net.curl", args(input.clone()))
                 .await;
-            assert!(!out.ok, "{a}");
+            assert!(!out.ok, "{input}");
             assert_eq!(out.error, want);
         }
-        let out = r
+        let out = router
             .dispatch(Ctx::default(), "net.curl", args(json!({"url": ":foo"})))
             .await;
         assert_eq!(
             out.error,
             "net.curl: bad url: parse \":foo\": missing protocol scheme"
         );
-        let out = r
+        let out = router
             .dispatch(
                 Ctx::default(),
                 "net.curl",
@@ -721,8 +748,8 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_private_and_loopback_destinations() {
-        let mut r = Router::new();
-        register(&mut r);
+        let mut router = Router::new();
+        register(&mut router);
         for (url, ipstr) in [
             ("http://127.0.0.1:9/", "127.0.0.1"),
             ("http://[::1]:9/", "::1"),
@@ -730,7 +757,7 @@ mod tests {
             ("http://192.168.0.1/", "192.168.0.1"),
             ("http://100.64.0.1/", "100.64.0.1"),
         ] {
-            let out = r
+            let out = router
                 .dispatch(Ctx::default(), "net.curl", args(json!({"url": url})))
                 .await;
             assert!(!out.ok, "{url}");
@@ -739,7 +766,7 @@ mod tests {
                 format!("net.curl: refusing private/loopback destination {ipstr}")
             );
         }
-        let out = r
+        let out = router
             .dispatch(
                 Ctx::default(),
                 "net.curl",
@@ -871,7 +898,8 @@ mod tests {
         assert_eq!(
             err.message,
             format!(
-                "Get \"http://127.0.0.1:{port}/stall-headers\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
+                "Get \"http://127.0.0.1:{port}/stall-headers\": \
+                 context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
             )
         );
     }
@@ -892,10 +920,10 @@ mod tests {
     async fn cancellation_aborts_the_request() {
         let (port, _) = serve().await;
         let cancel = CancellationToken::new();
-        let c = cancel.clone();
+        let cancel_handle = cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            c.cancel();
+            cancel_handle.cancel();
         });
         let err = run_curl(
             &cancel,

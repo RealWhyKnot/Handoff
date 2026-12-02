@@ -44,8 +44,8 @@ pub(super) fn search(
         pattern = "*".to_string();
     }
     let pattern = pattern.trim().to_string();
-    if let Err(e) = glob_match(&pattern, "probe.txt") {
-        return Err(err(format!("fs.search: bad pattern: {e}")));
+    if let Err(bad) = glob_match(&pattern, "probe.txt") {
+        return Err(err(format!("fs.search: bad pattern: {bad}")));
     }
 
     let max_results = match int_arg(args, "max_results").unwrap_or(200) {
@@ -57,7 +57,7 @@ pub(super) fn search(
     let include_hidden = bool_arg(args, "include_hidden").unwrap_or(false);
 
     let root = stat(&search_path)
-        .map_err(|e| read_err("fs.search", "GetFileAttributesEx", &search_path, &e))?;
+        .map_err(|io_err| read_err("fs.search", "GetFileAttributesEx", &search_path, &io_err))?;
     if !root.dir {
         return Err(err(format!(
             "fs.search: {search_path:?} is not a directory"
@@ -128,7 +128,8 @@ pub(super) fn search(
     });
     if visit_cap_hit {
         out["note"] = json!(format!(
-            "stopped after looking at {visit_cap} files and folders; search a smaller folder or lower max_depth"
+            "stopped after looking at {visit_cap} files and folders; \
+             search a smaller folder or lower max_depth"
         ));
     }
     Ok(out)

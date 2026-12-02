@@ -6,24 +6,40 @@ use crate::dispatch::{Args, CapResult, Ctx, HandlerError, Router, handler};
 use super::pwsh::ps_single_quote;
 use super::pwsh_out::{json_script_handler, run_pwsh_json};
 
-const INFO: &str = r#"
+const INFO: &str = concat!(
+    r#"
 $os = Get-CimInstance Win32_OperatingSystem
 $cs = Get-CimInstance Win32_ComputerSystem
 $bios = Get-CimInstance Win32_BIOS
-$cpus = @(Get-CimInstance Win32_Processor -Property Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed,SocketDesignation)
+"#,
+    r#"$cpus = @(Get-CimInstance Win32_Processor -Property "#,
+    r#"Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed,SocketDesignation)
 $mem = @(Get-CimInstance Win32_PhysicalMemory -Property Capacity -ErrorAction SilentlyContinue)
-$cv = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
-$dg = Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard -ClassName Win32_DeviceGuard -ErrorAction SilentlyContinue
-function Pick($map, $v) { if ($null -eq $v) { return $null }; $k = [int]$v; if ($map.ContainsKey($k)) { $map[$k] } else { [string]$v } }
-$domainRole = @{ 0 = 'StandaloneWorkstation'; 1 = 'MemberWorkstation'; 2 = 'StandaloneServer'; 3 = 'MemberServer'; 4 = 'BackupDomainController'; 5 = 'PrimaryDomainController' }
-$pcType = @{ 0 = 'Unspecified'; 1 = 'Desktop'; 2 = 'Mobile'; 3 = 'Workstation'; 4 = 'EnterpriseServer'; 5 = 'SOHOServer'; 6 = 'AppliancePC'; 7 = 'PerformanceServer'; 8 = 'Slate' }
+"#,
+    r#"$cv = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' "#,
+    r#"-ErrorAction SilentlyContinue
+$dg = Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard "#,
+    r#"-ClassName Win32_DeviceGuard -ErrorAction SilentlyContinue
+function Pick($map, $v) { if ($null -eq $v) { return $null }; $k = [int]$v; "#,
+    r#"if ($map.ContainsKey($k)) { $map[$k] } else { [string]$v } }
+$domainRole = @{ 0 = 'StandaloneWorkstation'; 1 = 'MemberWorkstation'; "#,
+    r#"2 = 'StandaloneServer'; 3 = 'MemberServer'; 4 = 'BackupDomainController'; "#,
+    r#"5 = 'PrimaryDomainController' }
+$pcType = @{ 0 = 'Unspecified'; 1 = 'Desktop'; 2 = 'Mobile'; 3 = 'Workstation'; "#,
+    r#"4 = 'EnterpriseServer'; 5 = 'SOHOServer'; 6 = 'AppliancePC'; "#,
+    r#"7 = 'PerformanceServer'; 8 = 'Slate' }
 $productType = @{ 1 = 'WorkStation'; 2 = 'DomainController'; 3 = 'Server' }
 $vbs = @{ 0 = 'Off'; 1 = 'EnabledNotRunning'; 2 = 'Running' }
-$dgSvc = @{ 0 = 'None'; 1 = 'CredentialGuard'; 2 = 'HypervisorEnforcedCodeIntegrity'; 3 = 'SystemGuardSecureLaunch'; 4 = 'SmmFirmwareMeasurement'; 5 = 'KernelModeHardwareEnforcedStackProtection'; 6 = 'KernelModeHardwareEnforcedStackProtectionAudit'; 7 = 'HypervisorEnforcedPagingTranslation' }
+$dgSvc = @{ 0 = 'None'; 1 = 'CredentialGuard'; 2 = 'HypervisorEnforcedCodeIntegrity'; "#,
+    r#"3 = 'SystemGuardSecureLaunch'; 4 = 'SmmFirmwareMeasurement'; "#,
+    r#"5 = 'KernelModeHardwareEnforcedStackProtection'; "#,
+    r#"6 = 'KernelModeHardwareEnforcedStackProtectionAudit'; "#,
+    r#"7 = 'HypervisorEnforcedPagingTranslation' }
 $lang = $null
 try { $lang = [Globalization.CultureInfo]::new([int]$os.OSLanguage).Name } catch {}
 $installed = ($mem | Measure-Object -Property Capacity -Sum).Sum
-$fw = switch ($env:firmware_type) { 'UEFI' { 'Uefi' } 'Legacy' { 'Bios' } default { $env:firmware_type } }
+$fw = switch ($env:firmware_type) { "#,
+    r#"'UEFI' { 'Uefi' } 'Legacy' { 'Bios' } default { $env:firmware_type } }
 [ordered]@{
     WindowsProductName = [string]$os.Caption
     WindowsEditionId = [string]$cv.EditionID
@@ -59,7 +75,9 @@ $fw = switch ($env:firmware_type) { 'UEFI' { 'Uefi' } 'Legacy' { 'Bios' } defaul
     BiosManufacturer = [string]$bios.Manufacturer
     BiosVersion = [string]$bios.Version
     BiosSMBIOSBIOSVersion = [string]$bios.SMBIOSBIOSVersion
-    BiosReleaseDate = if ($bios.ReleaseDate) { $bios.ReleaseDate.ToUniversalTime().ToString("o") } else { $null }
+    "#,
+    r#"BiosReleaseDate = if ($bios.ReleaseDate) { "#,
+    r#"$bios.ReleaseDate.ToUniversalTime().ToString("o") } else { $null }
     BiosSerialNumber = [string]$bios.SerialNumber
     BiosFirmwareType = $fw
     CsName = [string]$cs.Name
@@ -76,7 +94,10 @@ $fw = switch ($env:firmware_type) { 'UEFI' { 'Uefi' } 'Legacy' { 'Bios' } defaul
     CsPCSystemType = Pick $pcType $cs.PCSystemType
     CsNumberOfProcessors = [int]$cs.NumberOfProcessors
     CsNumberOfLogicalProcessors = [int]$cs.NumberOfLogicalProcessors
-    CsProcessors = @($cpus | ForEach-Object { [ordered]@{ Name = ([string]$_.Name).Trim(); NumberOfCores = [int]$_.NumberOfCores; NumberOfLogicalProcessors = [int]$_.NumberOfLogicalProcessors; MaxClockSpeed = [int]$_.MaxClockSpeed; SocketDesignation = [string]$_.SocketDesignation } })
+    CsProcessors = @($cpus | ForEach-Object { [ordered]@{ Name = ([string]$_.Name).Trim(); "#,
+    r#"NumberOfCores = [int]$_.NumberOfCores; "#,
+    r#"NumberOfLogicalProcessors = [int]$_.NumberOfLogicalProcessors; "#,
+    r#"MaxClockSpeed = [int]$_.MaxClockSpeed; SocketDesignation = [string]$_.SocketDesignation } })
     CsTotalPhysicalMemory = [int64]$cs.TotalPhysicalMemory
     CsPhysicallyInstalledMemory = if ($installed) { [int64]($installed / 1KB) } else { $null }
     CsUserName = [string]$cs.UserName
@@ -86,10 +107,13 @@ $fw = switch ($env:firmware_type) { 'UEFI' { 'Uefi' } 'Legacy' { 'Bios' } defaul
     HyperVisorPresent = [bool]$cs.HypervisorPresent
     TimeZone = [TimeZoneInfo]::Local.DisplayName
     LogonServer = [string]$env:LOGONSERVER
-    DeviceGuardVirtualizationBasedSecurityStatus = if ($dg) { Pick $vbs $dg.VirtualizationBasedSecurityStatus } else { $null }
-    DeviceGuardSecurityServicesRunning = if ($dg) { ,@($dg.SecurityServicesRunning | ForEach-Object { Pick $dgSvc $_ }) } else { ,@() }
+    DeviceGuardVirtualizationBasedSecurityStatus = if ($dg) { "#,
+    r#"Pick $vbs $dg.VirtualizationBasedSecurityStatus } else { $null }
+    DeviceGuardSecurityServicesRunning = if ($dg) { "#,
+    r#",@($dg.SecurityServicesRunning | ForEach-Object { Pick $dgSvc $_ }) } else { ,@() }
 } | ConvertTo-Json -Compress -Depth 4
-"#;
+"#,
+);
 
 const UPTIME: &str = r#"
 $os = Get-CimInstance Win32_OperatingSystem
@@ -103,21 +127,27 @@ $up = ($now - $boot).TotalSeconds
 } | ConvertTo-Json -Compress
 "#;
 
-const HOTFIXES: &str = r#"
+const HOTFIXES: &str = concat!(
+    r#"
 Get-HotFix |
     Sort-Object InstalledOn -Descending |
-    Select-Object HotFixID,Description,InstalledBy,@{n='InstalledOn';e={ if ($_.InstalledOn) { $_.InstalledOn.ToString("o") } else { $null } }} |
+    Select-Object HotFixID,Description,InstalledBy,@{n='InstalledOn';e={ "#,
+    r#"if ($_.InstalledOn) { $_.InstalledOn.ToString("o") } else { $null } }} |
     ConvertTo-Json -Compress -Depth 4
-"#;
+"#,
+);
 
-const ENV_TEMPLATE: &str = r"
+const ENV_TEMPLATE: &str = concat!(
+    r"
 $scope = @@SCOPE@@
 $prefix = @@PREFIX@@
 $entries = New-Object System.Collections.Generic.List[object]
 function Add-Scope($name, $target) {
     foreach ($entry in [Environment]::GetEnvironmentVariables($target).GetEnumerator()) {
         $key = [string]$entry.Key
-        if ($prefix -and -not $key.ToLowerInvariant().StartsWith($prefix.ToLowerInvariant())) { return }
+        ",
+    r"if ($prefix -and -not $key.ToLowerInvariant().StartsWith($prefix.ToLowerInvariant())) { ",
+    r"return }
         $entries.Add([ordered]@{
             scope = $name
             name  = $key
@@ -134,7 +164,8 @@ if ($scope -eq 'all' -or $scope -eq 'process') { Add-Scope 'process' 'Process' }
     count   = $entries.Count
     entries = @($entries | Sort-Object scope, name)
 } | ConvertTo-Json -Compress -Depth 4
-";
+",
+);
 
 const USERS: &str = r#"
 $logon = Get-CimInstance Win32_LoggedOnUser -ErrorAction SilentlyContinue |
@@ -187,15 +218,19 @@ $now = Get-Date
 } | ConvertTo-Json -Compress
 "#;
 
-const REBOOT_REQUIRED: &str = r"
+const REBOOT_REQUIRED: &str = concat!(
+    r"
 $reasons = @()
-if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
+if (Test-Path ",
+    r"'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
     $reasons += 'component_based_servicing'
 }
-if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') {
+if (Test-Path ",
+    r"'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') {
     $reasons += 'windows_update'
 }
-$sessionManager = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue
+$sessionManager = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' ",
+    r"-Name PendingFileRenameOperations -ErrorAction SilentlyContinue
 if ($null -ne $sessionManager -and $sessionManager.PendingFileRenameOperations) {
     $reasons += 'pending_file_rename'
 }
@@ -205,9 +240,11 @@ $computerName = $env:COMPUTERNAME
     reasons = @($reasons)
     computer_name = $computerName
 } | ConvertTo-Json -Compress
-";
+",
+);
 
-const POWER: &str = r"
+const POWER: &str = concat!(
+    r"
 Add-Type -AssemblyName System.Windows.Forms
 $status = [System.Windows.Forms.SystemInformation]::PowerStatus
 $plans = foreach ($line in @(powercfg.exe /list)) {
@@ -223,19 +260,25 @@ $active = @($plans | Where-Object { $_.active } | Select-Object -First 1)
 [ordered]@{
     active_plan = if ($active.Count) { $active[0].name } else { $null }
     power_line = [string]$status.PowerLineStatus
-    battery_percent = if ($status.BatteryChargeStatus -band 128) { $null } else { [int]($status.BatteryLifePercent * 100) }
+    ",
+    r"battery_percent = if ($status.BatteryChargeStatus -band 128) { $null } ",
+    r"else { [int]($status.BatteryLifePercent * 100) }
     plans = @($plans)
 } | ConvertTo-Json -Compress -Depth 4
-";
+",
+);
 
-const RESOURCES_TEMPLATE: &str = r#"
+const RESOURCES_TEMPLATE: &str = concat!(
+    r#"
 $top = @@TOP@@
 $sampleMs = 1000
 $sampled = Get-Date
-$cpuQuery = "SELECT PercentProcessorTime,Timestamp_Sys100NS FROM Win32_PerfRawData_PerfOS_Processor WHERE Name='_Total'"
+$cpuQuery = "SELECT PercentProcessorTime,Timestamp_Sys100NS FROM "#,
+    r#"Win32_PerfRawData_PerfOS_Processor WHERE Name='_Total'"
 $c1 = Get-CimInstance -Query $cpuQuery -ErrorAction SilentlyContinue
 $first = @{}
-foreach ($p in Get-Process -ErrorAction SilentlyContinue) { if ($null -ne $p.CPU) { $first[$p.Id] = [double]$p.CPU } }
+foreach ($p in Get-Process -ErrorAction SilentlyContinue) { "#,
+    r#"if ($null -ne $p.CPU) { $first[$p.Id] = [double]$p.CPU } }
 $clock = [Diagnostics.Stopwatch]::StartNew()
 Start-Sleep -Milliseconds $sampleMs
 $procs = @(Get-Process -ErrorAction SilentlyContinue)
@@ -245,10 +288,12 @@ $cpuPct = $null
 if ($c1 -and $c2) {
     $dt = [double]$c2.Timestamp_Sys100NS - [double]$c1.Timestamp_Sys100NS
     $didle = [double]$c2.PercentProcessorTime - [double]$c1.PercentProcessorTime
-    if ($dt -gt 0) { $cpuPct = [math]::Round([math]::Min(100, [math]::Max(0, (1 - $didle / $dt) * 100)), 1) }
+    if ($dt -gt 0) { "#,
+    r#"$cpuPct = [math]::Round([math]::Min(100, [math]::Max(0, (1 - $didle / $dt) * 100)), 1) }
 }
 $cores = [Environment]::ProcessorCount
-$os = Get-CimInstance Win32_OperatingSystem -Property TotalVisibleMemorySize,FreePhysicalMemory -ErrorAction SilentlyContinue
+$os = Get-CimInstance Win32_OperatingSystem "#,
+    r#"-Property TotalVisibleMemorySize,FreePhysicalMemory -ErrorAction SilentlyContinue
 $page = Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue |
     Select-Object @{n='name';e={[string]$_.Name}},
                   @{n='allocated_mb';e={[int]$_.AllocatedBaseSize}},
@@ -257,7 +302,9 @@ $page = Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue |
 $rows = foreach ($p in $procs) {
     $pct = $null
     if ($null -ne $p.CPU -and $first.ContainsKey($p.Id) -and $elapsed -gt 0) {
-        $pct = [math]::Round([math]::Max(0, ([double]$p.CPU - $first[$p.Id]) / $elapsed / $cores * 100), 1)
+        "#,
+    r#"$pct = [math]::Round([math]::Max(0, ([double]$p.CPU - $first[$p.Id]) / "#,
+    r#"$elapsed / $cores * 100), 1)
     }
     [pscustomobject]@{
         pid = [int]$p.Id
@@ -268,8 +315,11 @@ $rows = foreach ($p in $procs) {
         ws = [int64]$p.WorkingSet64
     }
 }
-$topByMemory = $rows | Sort-Object ws -Descending | Select-Object -First $top | Select-Object pid,name,working_set_mb,cpu_percent,cpu_seconds
-$topByCpu = $rows | Where-Object { $null -ne $_.cpu_percent } | Sort-Object cpu_percent, cpu_seconds -Descending | Select-Object -First $top | Select-Object pid,name,cpu_percent,cpu_seconds,working_set_mb
+$topByMemory = $rows | Sort-Object ws -Descending | Select-Object -First $top | "#,
+    r#"Select-Object pid,name,working_set_mb,cpu_percent,cpu_seconds
+$topByCpu = $rows | Where-Object { $null -ne $_.cpu_percent } | "#,
+    r#"Sort-Object cpu_percent, cpu_seconds -Descending | Select-Object -First $top | "#,
+    r#"Select-Object pid,name,cpu_percent,cpu_seconds,working_set_mb
 $totalMB = if ($os) { [double]$os.TotalVisibleMemorySize / 1024 } else { $null }
 $freeMB = if ($os) { [double]$os.FreePhysicalMemory / 1024 } else { $null }
 $usedPct = $null
@@ -289,13 +339,17 @@ if ($null -ne $totalMB -and $totalMB -gt 0 -and $null -ne $freeMB) {
     top_processes_by_memory = @($topByMemory)
     top_processes_by_cpu = @($topByCpu)
 } | ConvertTo-Json -Compress -Depth 5
-"#;
+"#,
+);
 
-const TIME_SYNC: &str = r"
+const TIME_SYNC: &str = concat!(
+    r"
 $lines = @(w32tm /query /status /verbose 2>&1 | ForEach-Object { [string]$_ })
 $code = $LASTEXITCODE
 $svc = Get-Service -Name W32Time -ErrorAction SilentlyContinue
-$params = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters' -ErrorAction SilentlyContinue
+$params = Get-ItemProperty ",
+    r"-LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters' ",
+    r"-ErrorAction SilentlyContinue
 [ordered]@{
     exit_code = $code
     service = if ($svc) { [string]$svc.Status } else { 'NotInstalled' }
@@ -304,11 +358,12 @@ $params = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services
     configured_servers = if ($params) { [string]$params.NtpServer } else { $null }
     lines = $lines
 } | ConvertTo-Json -Compress -Depth 3
-";
+",
+);
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/sys.json"),
         vec![
             ("sys.info", json_script_handler(INFO)),
@@ -327,7 +382,7 @@ pub fn register(r: &mut Router) {
 
 fn string_arg(args: &Args, name: &str, default: &str) -> String {
     match args.get(name) {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(text)) => text.clone(),
         _ => default.to_string(),
     }
 }
@@ -367,8 +422,8 @@ async fn sys_env(ctx: Ctx, args: Args) -> CapResult {
 
 pub fn resource_top_arg(args: &Args) -> i64 {
     let mut top = 10;
-    if let Some(n) = args.get("top").and_then(Value::as_i64) {
-        top = n;
+    if let Some(value) = args.get("top").and_then(Value::as_i64) {
+        top = value;
     }
     if top <= 0 {
         top = 10;
@@ -383,25 +438,30 @@ async fn sys_resources(ctx: Ctx, args: Args) -> CapResult {
         .map_err(HandlerError::from)
 }
 
-fn leading_number(s: &str) -> Option<f64> {
-    let t = s.trim_start();
-    let end = t
+fn leading_number(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim_start();
+    let end = trimmed
         .char_indices()
-        .find(|&(i, c)| !(c.is_ascii_digit() || c == '.' || (i == 0 && c == '-')))
-        .map_or(t.len(), |(i, _)| i);
-    t[..end].parse::<f64>().ok().filter(|f| f.is_finite())
+        .find(|&(index, character)| {
+            !(character.is_ascii_digit() || character == '.' || (index == 0 && character == '-'))
+        })
+        .map_or(trimmed.len(), |(index, _)| index);
+    trimmed[..end]
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())
 }
 
-fn in_parens(s: &str) -> Option<String> {
-    let open = s.find('(')?;
-    let close = s.rfind(')')?;
-    (close > open).then(|| s[open + 1..close].trim().to_string())
+fn in_parens(raw: &str) -> Option<String> {
+    let open = raw.find('(')?;
+    let close = raw.rfind(')')?;
+    (close > open).then(|| raw[open + 1..close].trim().to_string())
 }
 
-fn num_value(v: Option<f64>) -> Value {
-    match v {
-        Some(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => json!(f.to_i64()),
-        Some(f) => json!(f),
+fn num_value(value: Option<f64>) -> Value {
+    match value {
+        Some(number) if number.fract() == 0.0 && number.abs() < 9.0e15 => json!(number.to_i64()),
+        Some(number) => json!(number),
         None => Value::Null,
     }
 }
@@ -409,27 +469,23 @@ fn num_value(v: Option<f64>) -> Value {
 pub fn parse_w32tm_status(lines: &[String], now_ms: i64) -> Map<String, Value> {
     let mut out = Map::new();
     for line in lines {
-        let Some(i) = line.find(':') else { continue };
-        let key = line[..i].trim().to_ascii_lowercase();
-        let value = line[i + 1..].trim();
+        let Some(colon) = line.find(':') else {
+            continue;
+        };
+        let key = line[..colon].trim().to_ascii_lowercase();
+        let value = line[colon + 1..].trim();
         match key.as_str() {
             "leap indicator" => {
                 out.insert("leap_indicator".into(), json!(value));
             }
-            "stratum" => {
-                out.insert("stratum".into(), num_value(leading_number(value)));
-            }
-            "root delay" => {
-                out.insert(
-                    "root_delay_seconds".into(),
-                    num_value(leading_number(value)),
-                );
-            }
-            "root dispersion" => {
-                out.insert(
-                    "root_dispersion_seconds".into(),
-                    num_value(leading_number(value)),
-                );
+            "stratum" | "root delay" | "root dispersion" | "phase offset" => {
+                let field = match key.as_str() {
+                    "stratum" => "stratum",
+                    "root delay" => "root_delay_seconds",
+                    "root dispersion" => "root_dispersion_seconds",
+                    _ => "phase_offset_seconds",
+                };
+                out.insert(field.into(), num_value(leading_number(value)));
             }
             "referenceid" => {
                 out.insert("reference_id".into(), json!(value));
@@ -447,14 +503,8 @@ pub fn parse_w32tm_status(lines: &[String], now_ms: i64) -> Map<String, Value> {
                 );
             }
             "poll interval" => {
-                let secs = in_parens(value).and_then(|p| leading_number(&p));
+                let secs = in_parens(value).and_then(|inner| leading_number(&inner));
                 out.insert("poll_interval_seconds".into(), num_value(secs));
-            }
-            "phase offset" => {
-                out.insert(
-                    "phase_offset_seconds".into(),
-                    num_value(leading_number(value)),
-                );
             }
             "state machine" => {
                 out.insert(
@@ -475,8 +525,8 @@ pub fn parse_w32tm_status(lines: &[String], now_ms: i64) -> Map<String, Value> {
                     "seconds_since_last_good_sync".into(),
                     num_value(secs.map(f64::round)),
                 );
-                if let Some(s) = secs {
-                    let at = now_ms - (s * 1000.0).to_i64().unwrap_or(0);
+                if let Some(seconds) = secs {
+                    let at = now_ms - (seconds * 1000.0).to_i64().unwrap_or(0);
                     out.insert(
                         "last_good_sync_utc".into(),
                         json!(crate::util::format_utc_ms(at)),
@@ -493,8 +543,9 @@ pub fn shape_time_sync(raw: &Value, now_ms: i64) -> Value {
     let lines: Vec<String> = raw
         .get("lines")
         .and_then(Value::as_array)
-        .map_or_default(|a| {
-            a.iter()
+        .map_or_default(|array| {
+            array
+                .iter()
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect()
@@ -515,8 +566,8 @@ pub fn shape_time_sync(raw: &Value, now_ms: i64) -> Value {
     } else {
         let text = lines
             .iter()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
         out.insert("error".into(), json!(text));
@@ -542,16 +593,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     #[test]
     fn registers_the_sys_kinds() {
-        let mut r = Router::new();
-        register(&mut r);
+        let mut router = Router::new();
+        register(&mut router);
         assert_eq!(
-            r.kinds(),
+            router.kinds(),
             vec![
                 "sys.env",
                 "sys.hotfixes",
@@ -666,7 +717,10 @@ Time since Last Good Sync Time: 15080.9746700s
         let raw = json!({
             "exit_code": -2_147_023_838,
             "service": "Stopped",
-            "lines": ["The following error occurred: The service has not been started. (0x80070426)"],
+            "lines": [
+                "The following error occurred: \
+                 The service has not been started. (0x80070426)"
+            ],
         });
         let got = shape_time_sync(&raw, 0);
         assert_eq!(got["service"], "Stopped");

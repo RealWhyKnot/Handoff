@@ -22,9 +22,9 @@ pub(super) fn system_lookup(host: String) -> BoxFuture<'static, Result<Vec<IpAdd
         match tokio::net::lookup_host((host.as_str(), 0)).await {
             Ok(addrs) => {
                 let mut out: Vec<IpAddr> = Vec::new();
-                for a in addrs {
-                    if !out.contains(&a.ip()) {
-                        out.push(a.ip());
+                for address in addrs {
+                    if !out.contains(&address.ip()) {
+                        out.push(address.ip());
                     }
                 }
                 Ok(out)
@@ -42,30 +42,30 @@ pub(super) fn system_lookup(host: String) -> BoxFuture<'static, Result<Vec<IpAdd
 
 #[must_use]
 pub fn split_host_port_ok(hostport: &str) -> bool {
-    let Some(i) = hostport.rfind(':') else {
+    let Some(colon) = hostport.rfind(':') else {
         return false;
     };
-    let (j, k);
+    let (open_search, close_search);
     if hostport.starts_with('[') {
         let Some(end) = hostport.find(']') else {
             return false;
         };
-        if end + 1 == hostport.len() || end + 1 != i {
+        if end + 1 == hostport.len() || end + 1 != colon {
             return false;
         }
-        j = 1;
-        k = end + 1;
+        open_search = 1;
+        close_search = end + 1;
     } else {
-        if hostport[..i].contains(':') {
+        if hostport[..colon].contains(':') {
             return false;
         }
-        j = 0;
-        k = 0;
+        open_search = 0;
+        close_search = 0;
     }
-    if hostport[j..].contains('[') {
+    if hostport[open_search..].contains('[') {
         return false;
     }
-    if hostport[k..].contains(']') {
+    if hostport[close_search..].contains(']') {
         return false;
     }
     true
@@ -121,7 +121,7 @@ pub async fn validate_tunnel_target_host_with(
     }
 
     let addrs = match tokio::time::timeout(HOST_LOOKUP_TIME, lookup(host.to_string())).await {
-        Ok(Ok(a)) => a,
+        Ok(Ok(resolved)) => resolved,
         Ok(Err(err)) => {
             return Err(format!(
                 "tunnel.open: resolve host {}: {err}",
@@ -158,8 +158,12 @@ pub fn is_reasonable_tunnel_hostname(host: &str) -> bool {
     if host.len() > 253 {
         return false;
     }
-    host.chars()
-        .all(|r| r == '.' || r == '-' || r == '_' || r.is_ascii_alphanumeric())
+    host.chars().all(|character| {
+        character == '.'
+            || character == '-'
+            || character == '_'
+            || character.is_ascii_alphanumeric()
+    })
 }
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -179,8 +183,8 @@ fn v4_allowed(ip: Ipv4Addr) -> bool {
     if ip.is_loopback() || ip.is_private() || ip.is_link_local() {
         return true;
     }
-    let o = ip.octets();
-    o[0] == 100 && o[1] & 0xc0 == 64
+    let octets = ip.octets();
+    octets[0] == 100 && octets[1] & 0xc0 == 64
 }
 
 fn v6_allowed(ip: Ipv6Addr) -> bool {

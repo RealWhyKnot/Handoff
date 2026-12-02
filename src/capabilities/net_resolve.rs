@@ -10,11 +10,11 @@ use crate::dispatch::{Args, CapResult, Ctx, HandlerError, Router, Spec, handler}
 use super::net::arg_string;
 use super::net_probes::valid_target;
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     let mut specs: Vec<Spec> = serde_json::from_str(include_str!("specs/net_resolve.json"))
         .expect("embedded capability specs are valid JSON");
     let spec = specs.remove(0);
-    r.register_spec(spec, handler(net_resolve));
+    router.register_spec(spec, handler(net_resolve));
 }
 
 pub fn go_ip(ip: IpAddr) -> IpAddr {
@@ -40,7 +40,7 @@ fn lookup_error_text(err: &std::io::Error) -> String {
         Some(_) => {
             let text = err.to_string();
             let text = match text.rfind(" (os error ") {
-                Some(i) => text[..i].to_string(),
+                Some(index) => text[..index].to_string(),
                 None => text,
             };
             format!("getaddrinfow: {text}")
@@ -67,16 +67,16 @@ pub async fn lookup_ip_addrs(
     };
     let timed = async {
         match deadline {
-            Some(d) => tokio::time::timeout_at(d, lookup).await.ok(),
+            Some(at) => tokio::time::timeout_at(at, lookup).await.ok(),
             None => Some(lookup.await),
         }
     };
     tokio::select! {
         () = cancel.cancelled() => Err(format!("lookup {host}: operation was canceled")),
-        r = timed => match r {
+        result = timed => match result {
             None => Err(format!("lookup {host}: i/o timeout")),
             Some(Ok(addrs)) => Ok(addrs),
-            Some(Err(e)) => Err(format!("lookup {host}: {}", lookup_error_text(&e))),
+            Some(Err(err)) => Err(format!("lookup {host}: {}", lookup_error_text(&err))),
         },
     }
 }
@@ -113,23 +113,23 @@ mod dns {
     const DNS_TYPE_CNAME: u16 = 5;
     const DNS_INFO_NO_RECORDS: i32 = 9501;
 
-    unsafe fn wide_to_string(p: *const u16) -> String {
+    unsafe fn wide_to_string(pointer: *const u16) -> String {
         // SAFETY: the caller passes null or a NUL-terminated string that outlives the call.
         unsafe {
-            if p.is_null() {
+            if pointer.is_null() {
                 return String::new();
             }
             let mut len = 0usize;
-            while *p.add(len) != 0 {
+            while *pointer.add(len) != 0 {
                 len += 1;
             }
-            String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+            String::from_utf16_lossy(std::slice::from_raw_parts(pointer, len))
         }
     }
 
-    fn same_name(a: &str, b: &str) -> bool {
-        a.trim_end_matches('.')
-            .eq_ignore_ascii_case(b.trim_end_matches('.'))
+    fn same_name(left: &str, right: &str) -> bool {
+        left.trim_end_matches('.')
+            .eq_ignore_ascii_case(right.trim_end_matches('.'))
     }
 
     pub(super) fn lookup_cname(name: &str) -> String {
@@ -157,20 +157,20 @@ mod dns {
         unsafe {
             for _ in 0..10 {
                 let mut next_name: Option<String> = None;
-                let mut p = rec;
-                while !p.is_null() {
-                    let r = &*p;
-                    if r.flags & 3 == 1
-                        && r.rtype == DNS_TYPE_CNAME
-                        && same_name(&current, &wide_to_string(r.name))
+                let mut pointer = rec;
+                while !pointer.is_null() {
+                    let record = &*pointer;
+                    if record.flags & 3 == 1
+                        && record.rtype == DNS_TYPE_CNAME
+                        && same_name(&current, &wide_to_string(record.name))
                     {
-                        next_name = Some(wide_to_string(r.name_host));
+                        next_name = Some(wide_to_string(record.name_host));
                         break;
                     }
-                    p = r.next;
+                    pointer = record.next;
                 }
                 match next_name {
-                    Some(n) => current = n,
+                    Some(next) => current = next,
                     None => break,
                 }
             }
@@ -188,12 +188,12 @@ mod dns {
 }
 
 pub async fn lookup_cname(cancel: &CancellationToken, name: &str, deadline: Instant) -> String {
-    let n = name.to_string();
-    let work = tokio::task::spawn_blocking(move || dns::lookup_cname(&n));
+    let owned = name.to_string();
+    let work = tokio::task::spawn_blocking(move || dns::lookup_cname(&owned));
     tokio::select! {
         () = cancel.cancelled() => String::new(),
-        r = tokio::time::timeout_at(deadline, work) => match r {
-            Ok(Ok(s)) => s,
+        result = tokio::time::timeout_at(deadline, work) => match result {
+            Ok(Ok(cname)) => cname,
             _ => String::new(),
         },
     }
@@ -225,28 +225,28 @@ async fn net_resolve(ctx: Ctx, args: Args) -> CapResult {
     let looked_up = lookup_ip_addrs(&ctx.cancel, &name, Some(deadline)).await;
     let elapsed = crate::util::millis_i64(started.elapsed());
     let addrs = match looked_up {
-        Ok(a) => a,
-        Err(e) => {
+        Ok(list) => list,
+        Err(err) => {
             return Ok(json!({
                 "name": name,
                 "type": want,
                 "resolved": false,
                 "addresses": Vec::<String>::new(),
-                "error": e,
+                "error": err,
                 "elapsed_ms": elapsed,
             }));
         }
     };
 
     let mut out: Vec<String> = Vec::with_capacity(addrs.len());
-    for a in addrs {
-        let v4 = is_v4(a);
+    for address in addrs {
+        let v4 = is_v4(address);
         match want.as_str() {
             "a" if !v4 => continue,
             "aaaa" if v4 => continue,
             _ => {}
         }
-        out.push(ip_string(a));
+        out.push(ip_string(address));
     }
 
     let cname = lookup_cname(&ctx.cancel, &name, deadline).await;
@@ -266,21 +266,23 @@ mod tests {
     use crate::dispatch::Args;
     use serde_json::Value;
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
-    async fn run(a: Value) -> crate::dispatch::Outcome {
-        let mut r = Router::new();
-        register(&mut r);
-        r.dispatch(Ctx::default(), "net.resolve", args(a)).await
+    async fn run(raw: Value) -> crate::dispatch::Outcome {
+        let mut router = Router::new();
+        register(&mut router);
+        router
+            .dispatch(Ctx::default(), "net.resolve", args(raw))
+            .await
     }
 
     #[test]
     fn registers_the_spec_from_the_hello_fixture() {
-        let mut r = Router::new();
-        register(&mut r);
-        let spec = r.spec_for("net.resolve").unwrap();
+        let mut router = Router::new();
+        register(&mut router);
+        let spec = router.spec_for("net.resolve").unwrap();
         assert_eq!(spec.label, "Resolve name");
         assert_eq!(spec.params.len(), 2);
     }

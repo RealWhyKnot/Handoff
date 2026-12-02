@@ -102,16 +102,16 @@ while ($stack.Count -gt 0 -and $visited.Count -lt $max) {
 
 const HIVES: [&str; 5] = ["HKLM", "HKCU", "HKCR", "HKU", "HKCC"];
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/reg.json"),
         vec![("reg.query", handler(reg_query))],
     );
 }
 
-fn key_char_allowed(c: char) -> bool {
-    c.is_ascii_alphanumeric() || " _-.\\/()[]@:".contains(c)
+fn key_char_allowed(character: char) -> bool {
+    character.is_ascii_alphanumeric() || " _-.\\/()[]@:".contains(character)
 }
 
 pub fn query_script(args: &Args) -> Result<String, HandlerError> {
@@ -184,18 +184,22 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     #[test]
     fn registers_reg_query_with_a_full_spec() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["reg.query"]);
-        let spec = r.spec_for("reg.query").unwrap();
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["reg.query"]);
+        let spec = router.spec_for("reg.query").unwrap();
         assert_eq!(spec.label, "Query registry");
-        assert!(spec.params.iter().any(|p| p.name == "key" && p.required));
+        assert!(
+            spec.params
+                .iter()
+                .any(|parameter| parameter.name == "key" && parameter.required)
+        );
     }
 
     #[test]

@@ -18,9 +18,9 @@ const PROMPT_LINES: usize = 25;
 
 static HISTORY: LazyLock<Mutex<Vec<Instant>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     for spec in load_specs(include_str!("specs/ps.json")) {
-        r.register_spec(spec, handler(ps_exec));
+        router.register_spec(spec, handler(ps_exec));
     }
 }
 
@@ -34,7 +34,7 @@ fn claim_slot(now: Instant, slot: Slot) -> Result<(), HandlerError> {
     let mut history = HISTORY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    history.retain(|t| now.saturating_duration_since(*t) < WINDOW);
+    history.retain(|when| now.saturating_duration_since(*when) < WINDOW);
     if history.len() >= LIMIT {
         return Err(HandlerError::plain(format!(
             "ps.exec: rate limit reached ({LIMIT} in last 1m0s)"
@@ -66,7 +66,8 @@ pub fn exec_script(args: &Args) -> Result<String, HandlerError> {
 pub fn consent_summary(script: &str) -> String {
     let shown = for_display(script, PROMPT_CHARS, PROMPT_LINES);
     let mut text = format!(
-        "Runs this PowerShell script on this computer. It can read, change, or delete files and start programs as the current user.
+        "Runs this PowerShell script on this computer. It can read, change, or delete files \
+         and start programs as the current user.
 
 {}",
         shown.text
@@ -121,8 +122,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     fn reset_history() {
@@ -134,11 +135,11 @@ mod tests {
 
     fn counting_prompt(allow: bool) -> (Prompt, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&calls);
+        let counter = Arc::clone(&calls);
         let prompt: Prompt = Arc::new(move |_, _| {
-            let c = Arc::clone(&c);
+            let counter = Arc::clone(&counter);
             Box::pin(async move {
-                c.fetch_add(1, Ordering::SeqCst);
+                counter.fetch_add(1, Ordering::SeqCst);
                 Ok(if allow {
                     crate::consent::Answer::ForGrant
                 } else {
@@ -151,9 +152,9 @@ mod tests {
 
     fn recording_prompt() -> (Prompt, Arc<std::sync::Mutex<Vec<String>>>) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let s = Arc::clone(&seen);
+        let recorded = Arc::clone(&seen);
         let prompt: Prompt = Arc::new(move |_, req| {
-            s.lock().unwrap().push(req.summary);
+            recorded.lock().unwrap().push(req.summary);
             Box::pin(async move { Ok(crate::consent::Answer::No) })
         });
         (prompt, seen)
@@ -180,9 +181,9 @@ mod tests {
     #[tokio::test]
     async fn the_whole_script_reaches_the_prompt() {
         let seen = Arc::new(std::sync::Mutex::new(None));
-        let s = Arc::clone(&seen);
+        let recorded = Arc::clone(&seen);
         let prompt: Prompt = Arc::new(move |_, req| {
-            *s.lock().unwrap() = Some(req);
+            *recorded.lock().unwrap() = Some(req);
             Box::pin(async move { Ok(crate::consent::Answer::No) })
         });
         let _guard = SessionGuard::with_prompt(prompt);
@@ -244,10 +245,10 @@ mod tests {
 
     #[test]
     fn registers_ps_exec_as_risky() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["ps.exec"]);
-        let spec = r.spec_for("ps.exec").unwrap();
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["ps.exec"]);
+        let spec = router.spec_for("ps.exec").unwrap();
         assert!(spec.risky);
         assert_eq!(spec.params[0].max_bytes, SCRIPT_CAP);
     }
@@ -403,9 +404,9 @@ mod tests {
         let (prompt, _calls) = counting_prompt(true);
         let _guard = SessionGuard::with_prompt(prompt);
         reset_history();
-        let mut r = Router::new();
-        register(&mut r);
-        let out = r
+        let mut router = Router::new();
+        register(&mut router);
+        let out = router
             .dispatch(Ctx::default(), "ps.exec", args(json!({"script": "exit 3"})))
             .await;
         assert!(!out.ok);

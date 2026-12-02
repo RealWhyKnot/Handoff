@@ -18,7 +18,7 @@ pub(crate) struct Node {
     pub info: Option<Info>,
 }
 
-pub(crate) fn walk_dir(root: &str, f: &mut dyn FnMut(&Node) -> Flow) {
+pub(crate) fn walk_dir(root: &str, visitor: &mut dyn FnMut(&Node) -> Flow) {
     let Ok(md) = fs::symlink_metadata(root) else {
         return;
     };
@@ -29,11 +29,11 @@ pub(crate) fn walk_dir(root: &str, f: &mut dyn FnMut(&Node) -> Flow) {
         is_dir: info.dir,
         info: Some(info),
     };
-    walk_node(&node, f);
+    walk_node(&node, visitor);
 }
 
-fn walk_node(node: &Node, f: &mut dyn FnMut(&Node) -> Flow) -> bool {
-    match f(node) {
+fn walk_node(node: &Node, visitor: &mut dyn FnMut(&Node) -> Flow) -> bool {
+    match visitor(node) {
         Flow::Stop => return false,
         Flow::SkipDir => return true,
         Flow::Continue => {}
@@ -45,14 +45,14 @@ fn walk_node(node: &Node, f: &mut dyn FnMut(&Node) -> Flow) -> bool {
         return true;
     };
     let mut items: Vec<fs::DirEntry> = rd.filter_map(std::result::Result::ok).collect();
-    items.sort_by_key(|e| e.file_name().to_string_lossy().into_owned());
+    items.sort_by_key(|entry| entry.file_name().to_string_lossy().into_owned());
     for ent in items {
         let name = ent.file_name().to_string_lossy().into_owned();
         let path = go_join(&node.path, &name);
         let info = ent.metadata().ok().map(|md| info_of(&md, &ent.path()));
         let is_dir = match &info {
-            Some(i) => i.dir,
-            None => ent.file_type().is_ok_and(|t| t.is_dir()),
+            Some(entry_metadata) => entry_metadata.dir,
+            None => ent.file_type().is_ok_and(|file_type| file_type.is_dir()),
         };
         let child = Node {
             path,
@@ -60,7 +60,7 @@ fn walk_node(node: &Node, f: &mut dyn FnMut(&Node) -> Flow) -> bool {
             is_dir,
             info,
         };
-        if !walk_node(&child, f) {
+        if !walk_node(&child, visitor) {
             return false;
         }
     }

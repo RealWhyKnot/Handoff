@@ -2,9 +2,12 @@ use crate::dispatch::{Args, CapResult, Ctx, HandlerError, Router, handler};
 
 use super::pwsh_out::run_pwsh_json;
 
-const UPDATE_HISTORY: &str = r#"
+const UPDATE_HISTORY: &str = concat!(
+    r#"
 $operations = @{ 1 = 'Installation'; 2 = 'Uninstallation'; 3 = 'Other' }
-$results = @{ 0 = 'NotStarted'; 1 = 'InProgress'; 2 = 'Succeeded'; 3 = 'SucceededWithErrors'; 4 = 'Failed'; 5 = 'Aborted' }
+"#,
+    r#"$results = @{ 0 = 'NotStarted'; 1 = 'InProgress'; 2 = 'Succeeded'; "#,
+    r#"3 = 'SucceededWithErrors'; 4 = 'Failed'; 5 = 'Aborted' }
 $entries = @()
 try {
     $session = New-Object -ComObject Microsoft.Update.Session
@@ -18,10 +21,16 @@ try {
             $entries += [ordered]@{
                 title       = [string]$h.Title
                 description = [string]$h.Description
-                operation   = if ($operations.ContainsKey([int]$h.Operation)) { $operations[[int]$h.Operation] } else { [string]$h.Operation }
-                result_code = if ($results.ContainsKey([int]$h.ResultCode)) { $results[[int]$h.ResultCode] } else { [string]$h.ResultCode }
+                "#,
+    r#"operation   = if ($operations.ContainsKey([int]$h.Operation)) { "#,
+    r#"$operations[[int]$h.Operation] } else { [string]$h.Operation }
+                "#,
+    r#"result_code = if ($results.ContainsKey([int]$h.ResultCode)) { "#,
+    r#"$results[[int]$h.ResultCode] } else { [string]$h.ResultCode }
                 hresult     = [string]$h.HResult
-                date_utc    = if ($h.Date) { ([datetime]$h.Date).ToUniversalTime().ToString("o") } else { $null }
+                "#,
+    r#"date_utc    = if ($h.Date) { "#,
+    r#"([datetime]$h.Date).ToUniversalTime().ToString("o") } else { $null }
                 client_app  = [string]$h.ClientApplicationID
                 support_url = [string]$h.SupportUrl
             }
@@ -39,10 +48,13 @@ try {
     count   = $entries.Count
     entries = @($entries)
 } | ConvertTo-Json -Compress -Depth 5
-"#;
+"#,
+);
 
-const DEFENDER_STATUS: &str = r#"
-$stateFlags = [ordered]@{ 1 = 'PendingFullScan'; 2 = 'PendingReboot'; 4 = 'PendingManualSteps'; 8 = 'PendingOfflineScan'; 16 = 'PendingCriticalFailure' }
+const DEFENDER_STATUS: &str = concat!(
+    r#"
+$stateFlags = [ordered]@{ 1 = 'PendingFullScan'; 2 = 'PendingReboot'; "#,
+    r#"4 = 'PendingManualSteps'; 8 = 'PendingOfflineScan'; 16 = 'PendingCriticalFailure' }
 $blockLevels = @{ 0 = 'Default'; 1 = 'Moderate'; 2 = 'High'; 4 = 'HighPlus'; 6 = 'ZeroTolerance' }
 function State-Name($v) {
     $n = [int]$v
@@ -64,15 +76,27 @@ try {
         tamper_protection_enabled         = [bool]$s.IsTamperProtected
         antivirus_signature_version       = [string]$s.AntivirusSignatureVersion
         antivirus_signature_age_days      = [int]$s.AntivirusSignatureAge
-        last_quickscan_utc                = if ($s.QuickScanEndTime) { $s.QuickScanEndTime.ToUniversalTime().ToString("o") } else { $null }
-        last_fullscan_utc                 = if ($s.FullScanEndTime) { $s.FullScanEndTime.ToUniversalTime().ToString("o") } else { $null }
+        "#,
+    r#"last_quickscan_utc                = if ($s.QuickScanEndTime) { "#,
+    r#"$s.QuickScanEndTime.ToUniversalTime().ToString("o") } else { $null }
+        "#,
+    r#"last_fullscan_utc                 = if ($s.FullScanEndTime) { "#,
+    r#"$s.FullScanEndTime.ToUniversalTime().ToString("o") } else { $null }
         computer_state                    = State-Name $s.ComputerState
         defender_engine_version           = [string]$s.AMEngineVersion
         defender_product_version          = [string]$s.AMProductVersion
-        full_scan_required                = if ($null -ne $s.FullScanRequired) { [bool]$s.FullScanRequired } else { $null }
-        cloud_block_level                 = if ($pref) { $b = [int]$pref.CloudBlockLevel; if ($blockLevels.ContainsKey($b)) { $blockLevels[$b] } else { [string]$b } } else { $null }
-        scan_avg_cpu_load_factor          = if ($pref) { [int]$pref.ScanAvgCPULoadFactor } else { $null }
-        exclusion_paths_count             = if ($pref -and $pref.ExclusionPath) { @($pref.ExclusionPath).Count } else { 0 }
+        "#,
+    r#"full_scan_required                = if ($null -ne $s.FullScanRequired) { "#,
+    r#"[bool]$s.FullScanRequired } else { $null }
+        cloud_block_level                 = if ($pref) { $b = [int]$pref.CloudBlockLevel; "#,
+    r#"if ($blockLevels.ContainsKey($b)) { $blockLevels[$b] } else { [string]$b } } "#,
+    r#"else { $null }
+        "#,
+    r#"scan_avg_cpu_load_factor          = if ($pref) { [int]$pref.ScanAvgCPULoadFactor } "#,
+    r#"else { $null }
+        "#,
+    r#"exclusion_paths_count             = if ($pref -and $pref.ExclusionPath) { "#,
+    r#"@($pref.ExclusionPath).Count } else { 0 }
     } | ConvertTo-Json -Compress -Depth 4
 } catch {
     [ordered]@{
@@ -80,9 +104,11 @@ try {
         error = $_.Exception.Message
     } | ConvertTo-Json -Compress
 }
-"#;
+"#,
+);
 
-const LOCAL_ADMINS: &str = r"
+const LOCAL_ADMINS: &str = concat!(
+    r"
 if (-not (Get-Command Get-LocalGroupMember -ErrorAction SilentlyContinue)) {
     [ordered]@{
         available = $false
@@ -101,7 +127,9 @@ try {
                 name = [string]$_.Name
                 object_class = [string]$_.ObjectClass
                 sid = if ($_.SID) { [string]$_.SID.Value } else { $null }
-                principal_source = if ($null -ne $_.PrincipalSource) { [string]$_.PrincipalSource } else { $null }
+                ",
+    r"principal_source = if ($null -ne $_.PrincipalSource) { ",
+    r"[string]$_.PrincipalSource } else { $null }
             }
         }
     [ordered]@{
@@ -118,11 +146,12 @@ try {
         members = @()
     } | ConvertTo-Json -Compress
 }
-";
+",
+);
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/sec.json"),
         vec![
             ("update.history", handler(update_history)),
@@ -156,13 +185,13 @@ mod tests {
 
     #[test]
     fn registers_the_security_kinds_with_labelled_specs() {
-        let mut r = Router::new();
-        register(&mut r);
+        let mut router = Router::new();
+        register(&mut router);
         assert_eq!(
-            r.kinds(),
+            router.kinds(),
             vec!["defender.status", "sec.local-admins", "update.history"]
         );
-        for spec in r.specs() {
+        for spec in router.specs() {
             assert!(!spec.label.is_empty(), "{} has no label", spec.kind);
         }
     }

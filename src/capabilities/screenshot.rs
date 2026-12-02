@@ -11,11 +11,11 @@ use super::consent::require_risk_consent;
 
 const SCREENSHOT_BUDGET: usize = 1500 * 1024;
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     let specs: Vec<Spec> = serde_json::from_str(include_str!("specs/screenshot.json"))
         .expect("embedded capability specs are valid JSON");
     for spec in specs {
-        r.register_spec(spec, handler(screenshot_handler));
+        router.register_spec(spec, handler(screenshot_handler));
     }
 }
 
@@ -35,17 +35,17 @@ impl ScreenshotOptions {
             quality: 70,
             max_width: 1600,
         };
-        if let Some(n) = args.get("display").and_then(Value::as_i64) {
-            opts.display = n;
+        if let Some(value) = args.get("display").and_then(Value::as_i64) {
+            opts.display = value;
         }
-        if let Some(s) = args.get("format").and_then(Value::as_str) {
-            opts.format = s.to_string();
+        if let Some(fmt) = args.get("format").and_then(Value::as_str) {
+            opts.format = fmt.to_string();
         }
-        if let Some(n) = args.get("quality").and_then(Value::as_i64) {
-            opts.quality = n;
+        if let Some(value) = args.get("quality").and_then(Value::as_i64) {
+            opts.quality = value;
         }
-        if let Some(n) = args.get("max_width").and_then(Value::as_i64) {
-            opts.max_width = n;
+        if let Some(value) = args.get("max_width").and_then(Value::as_i64) {
+            opts.max_width = value;
         }
         opts
     }
@@ -68,9 +68,9 @@ async fn screenshot_handler(ctx: Ctx, args: Args) -> CapResult {
     )
     .await?;
     let cancel = ctx.cancel.clone();
-    capture_within_budget(opts, move |o| {
+    capture_within_budget(opts, move |shot_options| {
         let cancel = cancel.clone();
-        async move { capture_screen(&cancel, &o).await }
+        async move { capture_screen(&cancel, &shot_options).await }
     })
     .await
 }
@@ -85,8 +85,8 @@ where
         let encoded = base64::engine::general_purpose::STANDARD.encode(&shot.data);
         if encoded.len() <= SCREENSHOT_BUDGET {
             let sum = Sha256::digest(&shot.data);
-            let hex: String = sum.iter().fold(String::new(), |mut out, b| {
-                write!(out, "{b:02x}").expect("writing to a String cannot fail");
+            let hex: String = sum.iter().fold(String::new(), |mut out, byte| {
+                write!(out, "{byte:02x}").expect("writing to a String cannot fail");
                 out
             });
             return Ok(json!({
@@ -107,7 +107,8 @@ where
             continue;
         }
         return Err(HandlerError::plain(format!(
-            "sys.screenshot: image is {} bytes encoded, over the {} byte limit; lower max_width or quality",
+            "sys.screenshot: image is {} bytes encoded, over the {} byte limit; \
+             lower max_width or quality",
             encoded.len(),
             SCREENSHOT_BUDGET
         )));
@@ -119,14 +120,16 @@ where
 
 pub fn png_to_jpeg(png_data: &[u8], quality: i64) -> Result<Vec<u8>, HandlerError> {
     let decode_err =
-        |e: String| HandlerError::plain(format!("sys.screenshot: decode capture: {e}"));
+        |err: String| HandlerError::plain(format!("sys.screenshot: decode capture: {err}"));
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png_data));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().map_err(|e| decode_err(e.to_string()))?;
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| decode_err(err.to_string()))?;
     let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
     let info = reader
         .next_frame(&mut buf)
-        .map_err(|e| decode_err(e.to_string()))?;
+        .map_err(|err| decode_err(err.to_string()))?;
     buf.truncate(info.buffer_size());
     let (Ok(width), Ok(height)) = (u16::try_from(info.width), u16::try_from(info.height)) else {
         return Err(HandlerError::plain(
@@ -136,7 +139,11 @@ pub fn png_to_jpeg(png_data: &[u8], quality: i64) -> Result<Vec<u8>, HandlerErro
     let (pixels, color) = match info.color_type {
         png::ColorType::Grayscale => (buf, jpeg_encoder::ColorType::Luma),
         png::ColorType::GrayscaleAlpha => (
-            buf.as_chunks::<2>().0.iter().map(|p| p[0]).collect(),
+            buf.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pixel| pixel[0])
+                .collect(),
             jpeg_encoder::ColorType::Luma,
         ),
         png::ColorType::Rgb => (buf, jpeg_encoder::ColorType::Rgb),
@@ -147,12 +154,12 @@ pub fn png_to_jpeg(png_data: &[u8], quality: i64) -> Result<Vec<u8>, HandlerErro
     };
     let quality = u8::try_from(quality)
         .ok()
-        .filter(|q| (1..=100).contains(q))
+        .filter(|value| (1..=100).contains(value))
         .unwrap_or(70);
     let mut out = Vec::new();
     jpeg_encoder::Encoder::new(&mut out, quality)
         .encode(&pixels, width, height, color)
-        .map_err(|e| HandlerError::plain(format!("sys.screenshot: encode jpeg: {e}")))?;
+        .map_err(|err| HandlerError::plain(format!("sys.screenshot: encode jpeg: {err}")))?;
     Ok(out)
 }
 
@@ -162,9 +169,9 @@ pub fn parse_shot_dimensions(line: &str) -> Option<(i64, i64, bool)> {
     if fields.len() != 3 {
         return None;
     }
-    let w = fields[0].parse::<i64>().ok()?;
-    let h = fields[1].parse::<i64>().ok()?;
-    Some((w, h, fields[2] == "1"))
+    let width = fields[0].parse::<i64>().ok()?;
+    let height = fields[1].parse::<i64>().ok()?;
+    Some((width, height, fields[2] == "1"))
 }
 
 #[cfg(not(windows))]
@@ -196,9 +203,9 @@ pub async fn capture_screen(
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
+        .map_or(0, |duration| duration.as_nanos());
     let dir = std::env::temp_dir().join(format!("handoff-shot-{}-{nanos}", std::process::id()));
-    std::fs::create_dir(&dir).map_err(|e| HandlerError::plain(e.to_string()))?;
+    std::fs::create_dir(&dir).map_err(|err| HandlerError::plain(err.to_string()))?;
     let dir = TempDir(dir);
     let out = dir.0.join("capture.png");
 
@@ -214,9 +221,9 @@ pub async fn capture_screen(
         ..Screenshot::default()
     };
     for line in String::from_utf8_lossy(&stdout).trim().lines() {
-        if let Some((w, h, scaled)) = parse_shot_dimensions(line.trim()) {
-            shot.width = w;
-            shot.height = h;
+        if let Some((width, height, scaled)) = parse_shot_dimensions(line.trim()) {
+            shot.width = width;
+            shot.height = height;
             shot.scaled = scaled;
         }
     }
@@ -226,7 +233,7 @@ pub async fn capture_screen(
 #[cfg(windows)]
 fn read_captured_file(path: &std::path::Path) -> Result<Vec<u8>, HandlerError> {
     let data = std::fs::read(path)
-        .map_err(|e| HandlerError::plain(format!("sys.screenshot: read capture: {e}")))?;
+        .map_err(|err| HandlerError::plain(format!("sys.screenshot: read capture: {err}")))?;
     if data.is_empty() {
         return Err(HandlerError::plain(
             "sys.screenshot: capture produced no image",
@@ -300,7 +307,7 @@ mod tests {
         }
     }
 
-    fn sample_png(w: u32, h: u32, color: png::ColorType) -> Vec<u8> {
+    fn sample_png(width: u32, height: u32, color: png::ColorType) -> Vec<u8> {
         let channels = match color {
             png::ColorType::Rgba => 4,
             png::ColorType::Rgb => 3,
@@ -308,11 +315,11 @@ mod tests {
             _ => 1,
         };
         let mut data = Vec::new();
-        for i in 0..(w * h * channels) {
-            data.push(u8::try_from(i % 251).unwrap());
+        for index in 0..(width * height * channels) {
+            data.push(u8::try_from(index % 251).unwrap());
         }
         let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, w, h);
+        let mut enc = png::Encoder::new(&mut out, width, height);
         enc.set_color(color);
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().unwrap().write_image_data(&data).unwrap();
@@ -411,19 +418,19 @@ mod tests {
     #[tokio::test]
     async fn oversize_capture_retries_once_at_half_width() {
         let widths = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let w = Arc::clone(&widths);
-        let out = capture_within_budget(opts(), move |o| {
-            let w = Arc::clone(&w);
+        let recorded = Arc::clone(&widths);
+        let out = capture_within_budget(opts(), move |shot_options| {
+            let recorded = Arc::clone(&recorded);
             async move {
-                w.lock().unwrap().push(o.max_width);
-                let size = if o.max_width == 1600 {
+                recorded.lock().unwrap().push(shot_options.max_width);
+                let size = if shot_options.max_width == 1600 {
                     2 * 1024 * 1024
                 } else {
                     10
                 };
                 Ok(Screenshot {
                     data: vec![0; size],
-                    width: o.max_width,
+                    width: shot_options.max_width,
                     height: 1,
                     scaled: true,
                 })
@@ -438,9 +445,9 @@ mod tests {
     #[tokio::test]
     async fn still_oversize_after_retry_is_an_error() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&calls);
+        let counter = Arc::clone(&calls);
         let err = capture_within_budget(opts(), move |_| {
-            c.fetch_add(1, Ordering::SeqCst);
+            counter.fetch_add(1, Ordering::SeqCst);
             async {
                 Ok(Screenshot {
                     data: vec![0; 2 * 1024 * 1024],
@@ -461,13 +468,13 @@ mod tests {
     #[tokio::test]
     async fn retry_width_never_drops_below_the_minimum() {
         let widths = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let w = Arc::clone(&widths);
-        let mut o = opts();
-        o.max_width = 400;
-        let _ = capture_within_budget(o, move |o| {
-            let w = Arc::clone(&w);
+        let recorded = Arc::clone(&widths);
+        let mut initial_options = opts();
+        initial_options.max_width = 400;
+        let _ = capture_within_budget(initial_options, move |shot_options| {
+            let recorded = Arc::clone(&recorded);
             async move {
-                w.lock().unwrap().push(o.max_width);
+                recorded.lock().unwrap().push(shot_options.max_width);
                 Ok(Screenshot {
                     data: vec![0; 2 * 1024 * 1024],
                     ..Screenshot::default()
@@ -490,16 +497,16 @@ mod tests {
 
     #[test]
     fn registers_sys_screenshot() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["sys.screenshot"]);
-        assert!(r.spec_for("sys.screenshot").unwrap().risky);
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["sys.screenshot"]);
+        assert!(router.spec_for("sys.screenshot").unwrap().risky);
     }
 
     #[cfg(windows)]
     #[test]
     fn script_embeds_options_and_quoted_path() {
-        let s = screenshot_script(
+        let script = screenshot_script(
             "C:\\a'b\\c.png",
             &ScreenshotOptions {
                 display: -1,
@@ -507,10 +514,10 @@ mod tests {
                 ..opts()
             },
         );
-        assert!(s.contains("$display = -1"));
-        assert!(s.contains("$maxWidth = 800"));
-        assert!(s.contains("'C:\\a''b\\c.png'"));
-        assert!(!s.contains("@@"));
+        assert!(script.contains("$display = -1"));
+        assert!(script.contains("$maxWidth = 800"));
+        assert!(script.contains("'C:\\a''b\\c.png'"));
+        assert!(!script.contains("@@"));
     }
 
     #[cfg(windows)]
@@ -526,12 +533,12 @@ mod tests {
         )
         .await
         {
-            Ok(s) => s,
-            Err(e) => {
+            Ok(shot) => shot,
+            Err(err) => {
                 assert!(
-                    !e.message.contains("malicious"),
+                    !err.message.contains("malicious"),
                     "blocked by antivirus: {}",
-                    e.message
+                    err.message
                 );
                 return;
             }
@@ -557,9 +564,9 @@ mod tests {
         let args = serde_json::json!({"max_width": 640, "quality": 50});
         let out = match screenshot_handler(Ctx::default(), args.as_object().unwrap().clone()).await
         {
-            Ok(v) => v,
-            Err(e) => {
-                assert!(!e.message.contains("malicious"), "{}", e.message);
+            Ok(value) => value,
+            Err(err) => {
+                assert!(!err.message.contains("malicious"), "{}", err.message);
                 return;
             }
         };
@@ -591,12 +598,12 @@ mod tests {
         )
         .await
         {
-            Ok(s) => s,
-            Err(e) => {
+            Ok(shot) => shot,
+            Err(err) => {
                 assert!(
-                    !e.message.contains("malicious"),
+                    !err.message.contains("malicious"),
                     "blocked by antivirus: {}",
-                    e.message
+                    err.message
                 );
                 return;
             }

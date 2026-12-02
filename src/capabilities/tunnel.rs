@@ -124,9 +124,9 @@ pub fn set_manager(mgr: Option<Arc<TunnelMgr>>) -> Option<Arc<TunnelMgr>> {
     std::mem::replace(&mut *manager_slot(), mgr)
 }
 
-pub fn register(r: &mut Router, bridge: Option<Bridge>) {
+pub fn register(router: &mut Router, bridge: Option<Bridge>) {
     let bridge: Arc<dyn TunnelBridge> = match bridge {
-        Some(b) => Arc::new(b),
+        Some(inner) => Arc::new(inner),
         None => Arc::new(NoBridge),
     };
     {
@@ -137,7 +137,7 @@ pub fn register(r: &mut Router, bridge: Option<Bridge>) {
         *slot = Some(TunnelMgr::new(bridge));
     }
     super::register_specs(
-        r,
+        router,
         include_str!("specs/tunnel.json"),
         vec![
             ("tunnel.open", handler(open_handler)),
@@ -167,7 +167,7 @@ pub fn enqueue_tunnel_frame(kind: &str, extras: &Args) {
 #[must_use]
 pub fn raw_string(args: &Args, key: &str) -> String {
     match args.get(key) {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(text)) => text.clone(),
         _ => String::new(),
     }
 }
@@ -185,24 +185,25 @@ async fn open_handler(ctx: Ctx, args: Args) -> CapResult {
     check_tunnel_host_text(&host_arg).map_err(HandlerError::plain)?;
 
     let summary = format!(
-        "Opens a network tunnel so the helper can reach {}. It stays open until you end the session or the helper closes it.",
+        "Opens a network tunnel so the helper can reach {}. \
+         It stays open until you end the session or the helper closes it.",
         tunnel_target_description(&host_arg, port)
     );
     require_risk_consent(&ctx, "tunnel.open", &summary).await?;
-    let t = mgr
+    let tunnel = mgr
         .open(&tunnel_id, port, &host_arg)
         .await
         .map_err(HandlerError::plain)?;
     tracing::info!(
         "tunnel open tunnel={} local={}:{}",
-        t.id,
-        t.local_host,
-        t.local_port
+        tunnel.id,
+        tunnel.local_host,
+        tunnel.local_port
     );
     Ok(json!({
-        "tunnel_id": t.id,
-        "local_port": t.local_port,
-        "local_host": t.local_host,
+        "tunnel_id": tunnel.id,
+        "local_port": tunnel.local_port,
+        "local_host": tunnel.local_host,
     }))
 }
 
@@ -283,9 +284,9 @@ mod tests {
     impl FakeBridge {
         fn stream_bytes(&self, tunnel_id: &str, stream_id: &str) -> Vec<u8> {
             let mut out = Vec::new();
-            for (t, s, p) in self.data.lock().unwrap().iter() {
-                if t == tunnel_id && s == stream_id {
-                    out.extend_from_slice(p);
+            for (tunnel_id_entry, stream_id_entry, payload) in self.data.lock().unwrap().iter() {
+                if tunnel_id_entry == tunnel_id && stream_id_entry == stream_id {
+                    out.extend_from_slice(payload);
                 }
             }
             out
@@ -302,10 +303,15 @@ mod tests {
         (bridge, mgr)
     }
 
-    async fn wait_echo(b: &FakeBridge, tunnel_id: &str, stream_id: &str, want: usize) -> Vec<u8> {
+    async fn wait_echo(
+        bridge: &FakeBridge,
+        tunnel_id: &str,
+        stream_id: &str,
+        want: usize,
+    ) -> Vec<u8> {
         let deadline = Instant::now() + LOOPBACK_WAIT;
         loop {
-            let got = b.stream_bytes(tunnel_id, stream_id);
+            let got = bridge.stream_bytes(tunnel_id, stream_id);
             if got.len() >= want {
                 return got;
             }
@@ -331,10 +337,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = i64::from(listener.local_addr().unwrap().port());
         let handle = tokio::spawn(async move {
-            while let Ok((mut c, _)) = listener.accept().await {
+            while let Ok((mut connection, _)) = listener.accept().await {
                 tokio::spawn(async move {
-                    let (mut r, mut w) = c.split();
-                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                    let (mut reader, mut writer) = connection.split();
+                    let _ = tokio::io::copy(&mut reader, &mut writer).await;
                 });
             }
         });
@@ -345,18 +351,21 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = i64::from(listener.local_addr().unwrap().port());
         let handle = tokio::spawn(async move {
-            while let Ok((mut c, _)) = listener.accept().await {
+            while let Ok((mut connection, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let mut req = Vec::new();
                     let mut buf = [0u8; 1024];
-                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                        match c.read(&mut buf).await {
+                    while !req.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match connection.read(&mut buf).await {
                             Ok(0) | Err(_) => return,
-                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                            Ok(bytes_read) => req.extend_from_slice(&buf[..bytes_read]),
                         }
                     }
-                    let _ = c
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 8\r\n\r\nfritz ok")
+                    let _ = connection
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                              Connection: close\r\nContent-Length: 8\r\n\r\nfritz ok",
+                        )
                         .await;
                 });
             }
@@ -364,23 +373,23 @@ mod tests {
         (port, handle)
     }
 
-    async fn wait_stream_count(t: &TunnelState, want: usize) {
+    async fn wait_stream_count(tunnel: &TunnelState, want: usize) {
         let deadline = Instant::now() + LOOPBACK_WAIT;
         loop {
-            let n = t.stream_count();
-            if n == want {
+            let count = tunnel.stream_count();
+            if count == want {
                 return;
             }
             assert!(
                 Instant::now() <= deadline,
-                "stream count = {n}, want {want}"
+                "stream count = {count}, want {want}"
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     fn prompt(answer: bool) -> Prompt {
@@ -434,8 +443,8 @@ mod tests {
         mgr.open("tn1", port, "127.0.0.1").await.unwrap();
         open_stream(&mgr, "tn1", "s1");
         let mut want = Vec::new();
-        for i in 0..200 {
-            let chunk = format!("{i:06}");
+        for index in 0..200 {
+            let chunk = format!("{index:06}");
             want.extend_from_slice(chunk.as_bytes());
             write_ordered(&mgr, "tn1", "s1", chunk.as_bytes());
         }
@@ -452,8 +461,8 @@ mod tests {
         mgr.open("tn1", port, "127.0.0.1").await.unwrap();
         open_stream(&mgr, "tn1", "s1");
         let mut want = Vec::new();
-        for i in 0..(STREAM_QUEUE_DEPTH * 3) {
-            let chunk = format!("{i:08}");
+        for index in 0..(STREAM_QUEUE_DEPTH * 3) {
+            let chunk = format!("{index:08}");
             want.extend_from_slice(chunk.as_bytes());
             write_ordered(&mgr, "tn1", "s1", chunk.as_bytes());
         }
@@ -478,7 +487,7 @@ mod tests {
         let deadline = Instant::now() + LOOPBACK_WAIT;
         loop {
             let got = bridge.stream_bytes("tn1", "s1");
-            if got.windows(8).any(|w| w == b"fritz ok") {
+            if got.windows(8).any(|window| window == b"fritz ok") {
                 break;
             }
             assert!(
@@ -506,9 +515,9 @@ mod tests {
     #[tokio::test]
     async fn manager_accepts_private_target() {
         let (_, mgr) = fake();
-        let t = mgr.open("tn1", 5555, "192.168.2.1").await.unwrap();
-        assert_eq!(t.local_host, "192.168.2.1");
-        assert_eq!(t.dial_host, "192.168.2.1");
+        let tunnel = mgr.open("tn1", 5555, "192.168.2.1").await.unwrap();
+        assert_eq!(tunnel.local_host, "192.168.2.1");
+        assert_eq!(tunnel.dial_host, "192.168.2.1");
     }
 
     fn fritz_lookup(host: String) -> BoxFuture<'static, Result<Vec<IpAddr>, String>> {
@@ -525,12 +534,12 @@ mod tests {
     #[tokio::test]
     async fn manager_pins_resolved_hostname() {
         let (_, mgr) = fake();
-        let t = mgr
+        let tunnel = mgr
             .open_with("tn1", 5555, "fritz.repeater", fritz_lookup)
             .await
             .unwrap();
-        assert_eq!(t.local_host, "fritz.repeater");
-        assert_eq!(t.dial_host, "192.168.2.103");
+        assert_eq!(tunnel.local_host, "fritz.repeater");
+        assert_eq!(tunnel.dial_host, "192.168.2.103");
     }
 
     #[tokio::test]
@@ -647,11 +656,17 @@ mod tests {
             "ff02::1",
             "2001:4860:4860::8888",
         ];
-        for s in allow {
-            assert!(is_allowed_tunnel_target_ip(s.parse().unwrap()), "{s}");
+        for address in allow {
+            assert!(
+                is_allowed_tunnel_target_ip(address.parse().unwrap()),
+                "{address}"
+            );
         }
-        for s in deny {
-            assert!(!is_allowed_tunnel_target_ip(s.parse().unwrap()), "{s}");
+        for address in deny {
+            assert!(
+                !is_allowed_tunnel_target_ip(address.parse().unwrap()),
+                "{address}"
+            );
         }
     }
 
@@ -662,7 +677,8 @@ mod tests {
         assert!(tunnel_target_description("LocalHost", 80).contains("this computer"));
         assert_eq!(
             tunnel_target_description("192.168.1.1", 80),
-            "a device on this computer's local network, 192.168.1.1:80 (for example a router or printer)"
+            "a device on this computer's local network, 192.168.1.1:80 \
+             (for example a router or printer)"
         );
     }
 
@@ -677,7 +693,7 @@ mod tests {
         while !bridge
             .close_reasons()
             .iter()
-            .any(|c| c.contains("frame too large"))
+            .any(|reason| reason.contains("frame too large"))
         {
             assert!(Instant::now() < deadline, "{:?}", bridge.close_reasons());
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -711,12 +727,13 @@ mod tests {
         let deadline = Instant::now() + LOOPBACK_WAIT;
         loop {
             let closes = bridge.close_reasons();
-            if let Some(c) = closes.first() {
+            if let Some(close_message) = closes.first() {
                 let want = format!(
-                    "tn1:s1:dial error: dial 127.0.0.1:{port}: dial tcp 127.0.0.1:{port}: connectex: "
+                    "tn1:s1:dial error: dial 127.0.0.1:{port}: \
+                     dial tcp 127.0.0.1:{port}: connectex: "
                 );
-                assert!(c.starts_with(&want), "{c}");
-                assert!(!c.contains("os error"), "{c}");
+                assert!(close_message.starts_with(&want), "{close_message}");
+                assert!(!close_message.contains("os error"), "{close_message}");
                 break;
             }
             assert!(Instant::now() < deadline, "no dial error reported");
@@ -737,8 +754,8 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.message, "the host declined this request");
-        if let Some(m) = set_manager(old) {
-            m.shutdown();
+        if let Some(manager) = set_manager(old) {
+            manager.shutdown();
         }
     }
 
@@ -766,8 +783,8 @@ mod tests {
             assert!(err.message.starts_with("tunnel.open: "), "{}", err.message);
         }
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
-        if let Some(m) = set_manager(old) {
-            m.shutdown();
+        if let Some(manager) = set_manager(old) {
+            manager.shutdown();
         }
     }
 
@@ -817,8 +834,8 @@ mod tests {
             .unwrap();
         assert_eq!(res, json!({"closed": false}));
 
-        if let Some(m) = set_manager(old) {
-            m.shutdown();
+        if let Some(manager) = set_manager(old) {
+            manager.shutdown();
         }
         server.abort();
     }
@@ -827,12 +844,12 @@ mod tests {
     async fn shutdown_closes_active_streams() {
         let (port, server) = start_echo_server().await;
         let (_, mgr) = fake();
-        let t = mgr.open("tn1", port, "127.0.0.1").await.unwrap();
+        let tunnel = mgr.open("tn1", port, "127.0.0.1").await.unwrap();
         open_stream(&mgr, "tn1", "s1");
-        wait_stream_count(&t, 1).await;
+        wait_stream_count(&tunnel, 1).await;
         mgr.shutdown();
         assert!(mgr.get("tn1").is_none());
-        assert_eq!(t.stream_count(), 0);
+        assert_eq!(tunnel.stream_count(), 0);
         server.abort();
     }
 

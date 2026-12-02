@@ -3,7 +3,8 @@ use crate::dispatch::{Args, CapResult, Ctx, HandlerError, Router, handler};
 use super::net::{arg_bool, arg_int};
 use super::pwsh_out::run_pwsh_json;
 
-const SHARES_TEMPLATE: &str = r"
+const SHARES_TEMPLATE: &str = concat!(
+    r"
 $includeHidden = $@@HIDDEN@@
 $includeSessions = $@@SESSIONS@@
 $max = @@MAX@@
@@ -25,7 +26,9 @@ try {
                 description = [string]$_.Description
                 share_state = [string]$_.ShareState
                 share_type = [string]$_.ShareType
-                current_users = if ($null -ne $_.CurrentUsers) { [int]$_.CurrentUsers } else { $null }
+                ",
+    r"current_users = if ($null -ne $_.CurrentUsers) { ",
+    r"[int]$_.CurrentUsers } else { $null }
                 special = [bool]$_.Special
                 encrypt_data = [bool]$_.EncryptData
                 caching_mode = [string]$_.CachingMode
@@ -47,8 +50,12 @@ if ($includeSessions) {
                     client_computer_name = [string]$_.ClientComputerName
                     client_user_name = [string]$_.ClientUserName
                     num_opens = if ($null -ne $_.NumOpens) { [int]$_.NumOpens } else { $null }
-                    seconds_exists = if ($null -ne $_.SecondsExists) { [int64]$_.SecondsExists } else { $null }
-                    seconds_idle = if ($null -ne $_.SecondsIdle) { [int64]$_.SecondsIdle } else { $null }
+                    ",
+    r"seconds_exists = if ($null -ne $_.SecondsExists) { ",
+    r"[int64]$_.SecondsExists } else { $null }
+                    ",
+    r"seconds_idle = if ($null -ne $_.SecondsIdle) { ",
+    r"[int64]$_.SecondsIdle } else { $null }
                     dialect = [string]$_.Dialect
                 }
             }
@@ -88,11 +95,12 @@ if ($includeSessions) {
     open_files = @($openFileEntries)
     errors = $errors
 } | ConvertTo-Json -Compress -Depth 5
-";
+",
+);
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/net_shares.json"),
         vec![("net.shares", handler(net_shares))],
     );
@@ -112,14 +120,14 @@ pub fn parse_net_shares_options(args: &Args) -> NetSharesOptions {
         include_sessions: true,
         max_results: 200,
     };
-    if let Some(v) = arg_bool(args, "include_hidden") {
-        opts.include_hidden = v;
+    if let Some(value) = arg_bool(args, "include_hidden") {
+        opts.include_hidden = value;
     }
-    if let Some(v) = arg_bool(args, "include_sessions") {
-        opts.include_sessions = v;
+    if let Some(value) = arg_bool(args, "include_sessions") {
+        opts.include_sessions = value;
     }
-    if let Some(v) = arg_int(args, "max_results") {
-        opts.max_results = v;
+    if let Some(value) = arg_int(args, "max_results") {
+        opts.max_results = value;
     }
     if opts.max_results <= 0 {
         opts.max_results = 200;
@@ -150,22 +158,22 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     #[test]
     fn registers_net_shares() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["net.shares"]);
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["net.shares"]);
     }
 
     #[test]
     fn options_default_and_clamp() {
-        let o = parse_net_shares_options(&Args::new());
+        let options = parse_net_shares_options(&Args::new());
         assert_eq!(
-            o,
+            options,
             NetSharesOptions {
                 include_hidden: false,
                 include_sessions: true,
@@ -184,13 +192,13 @@ mod tests {
             parse_net_shares_options(&args(json!({"max_results": 7}))).max_results,
             7
         );
-        let o = parse_net_shares_options(&args(
+        let options = parse_net_shares_options(&args(
             json!({"include_hidden": true, "include_sessions": false}),
         ));
-        assert!(o.include_hidden && !o.include_sessions);
-        let o =
+        assert!(options.include_hidden && !options.include_sessions);
+        let options =
             parse_net_shares_options(&args(json!({"include_hidden": "yes", "max_results": "9"})));
-        assert!(!o.include_hidden && o.max_results == 200);
+        assert!(!options.include_hidden && options.max_results == 200);
     }
 
     #[test]

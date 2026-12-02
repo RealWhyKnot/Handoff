@@ -11,9 +11,9 @@ use serde_json::Value;
 
 use crate::dispatch::{Args, CapResult, HandlerError, Router, handler};
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/fs.json"),
         vec![
             ("fs.ls", blocking_handler(fs_ls)),
@@ -65,45 +65,45 @@ pub fn register(r: &mut Router) {
     );
 }
 
-pub(crate) fn blocking_handler<F>(f: F) -> crate::dispatch::Handler
+pub(crate) fn blocking_handler<Function>(function: Function) -> crate::dispatch::Handler
 where
-    F: Fn(&Args) -> CapResult + Send + Sync + Clone + 'static,
+    Function: Fn(&Args) -> CapResult + Send + Sync + Clone + 'static,
 {
     handler(move |_ctx, args| {
-        let f = f.clone();
-        async move { run_blocking(move || f(&args)).await }
+        let function = function.clone();
+        async move { run_blocking(move || function(&args)).await }
     })
 }
 
-pub(crate) async fn run_blocking<T, F>(f: F) -> Result<T, HandlerError>
+pub(crate) async fn run_blocking<Out, Function>(function: Function) -> Result<Out, HandlerError>
 where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, HandlerError> + Send + 'static,
+    Out: Send + 'static,
+    Function: FnOnce() -> Result<Out, HandlerError> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(f).await {
-        Ok(v) => v,
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+    match tokio::task::spawn_blocking(function).await {
+        Ok(value) => value,
+        Err(join_err) if join_err.is_panic() => std::panic::resume_unwind(join_err.into_panic()),
         Err(_) => Err(HandlerError::plain("task cancelled")),
     }
 }
 
 pub(crate) fn str_arg(args: &Args, key: &str) -> Option<String> {
     match args.get(key) {
-        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::String(text)) => Some(text.clone()),
         _ => None,
     }
 }
 
 pub(crate) fn int_arg(args: &Args, key: &str) -> Option<i64> {
     match args.get(key) {
-        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::Number(number)) => number.as_i64(),
         _ => None,
     }
 }
 
 pub(crate) fn bool_arg(args: &Args, key: &str) -> Option<bool> {
     match args.get(key) {
-        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::Bool(flag)) => Some(*flag),
         _ => None,
     }
 }
@@ -112,31 +112,31 @@ pub(crate) fn err(msg: impl Into<String>) -> HandlerError {
     HandlerError::plain(msg)
 }
 
-pub(crate) fn path_err(op: &str, path: &str, e: &io::Error) -> HandlerError {
-    let text = e.to_string();
+pub(crate) fn path_err(op: &str, path: &str, io_err: &io::Error) -> HandlerError {
+    let text = io_err.to_string();
     let text = match text.rfind(" (os error ") {
-        Some(i) if text.ends_with(')') => text[..i].to_string(),
+        Some(index) if text.ends_with(')') => text[..index].to_string(),
         _ => text,
     };
     HandlerError::plain(format!("{op} {path}: {text}"))
 }
 
-pub(crate) fn read_err(kind: &str, op: &str, path: &str, e: &io::Error) -> HandlerError {
-    match e.kind() {
+pub(crate) fn read_err(kind: &str, op: &str, path: &str, io_err: &io::Error) -> HandlerError {
+    match io_err.kind() {
         io::ErrorKind::NotFound => err(format!("{kind}: {path} doesn't exist")),
         io::ErrorKind::PermissionDenied => {
             err(format!("{kind}: Windows won't let Handoff open {path}"))
         }
-        _ => path_err(op, path, e),
+        _ => path_err(op, path, io_err),
     }
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
     }
-    s
+    out
 }
 
 #[cfg(test)]
@@ -162,18 +162,18 @@ mod tests {
     use std::path::Path;
     use std::time::UNIX_EPOCH;
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     fn router() -> Router {
-        let mut r = Router::new();
-        register(&mut r);
-        r
+        let mut router = Router::new();
+        register(&mut router);
+        router
     }
 
-    async fn run(kind: &str, v: Value) -> crate::dispatch::Outcome {
-        router().dispatch(Ctx::default(), kind, args(v)).await
+    async fn run(kind: &str, value: Value) -> crate::dispatch::Outcome {
+        router().dispatch(Ctx::default(), kind, args(value)).await
     }
 
     fn lines(out: &crate::dispatch::Outcome) -> Vec<String> {
@@ -181,17 +181,17 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|v| v.as_str().unwrap().to_string())
+            .map(|value| value.as_str().unwrap().to_string())
             .collect()
     }
 
     fn numbered(dir: &Path) -> String {
         let target = dir.join("log.txt");
-        let mut s = String::new();
-        for i in 0..200 {
-            writeln!(s, "line-{i}").unwrap();
+        let mut text = String::new();
+        for index in 0..200 {
+            writeln!(text, "line-{index}").unwrap();
         }
-        fs::write(&target, s).unwrap();
+        fs::write(&target, text).unwrap();
         target.to_string_lossy().into_owned()
     }
 
@@ -267,9 +267,9 @@ mod tests {
             .tempdir()
             .unwrap();
         let root = dir.path();
-        for i in 0..120 {
-            fs::write(root.join(format!("log-{i}.txt")), "x").unwrap();
-            if i == 0 {
+        for index in 0..120 {
+            fs::write(root.join(format!("log-{index}.txt")), "x").unwrap();
+            if index == 0 {
                 fs::create_dir_all(root.join(".hidden")).unwrap();
                 fs::write(root.join(".hidden").join("secret.log"), "x").unwrap();
             }
@@ -346,11 +346,11 @@ mod tests {
     async fn tail_of_a_large_file_starts_on_a_line_boundary() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("big.log");
-        let mut s = String::new();
-        for i in 0..40000 {
-            writeln!(s, "entry-{i:06}").unwrap();
+        let mut text = String::new();
+        for index in 0..40000 {
+            writeln!(text, "entry-{index:06}").unwrap();
         }
-        fs::write(&target, &s).unwrap();
+        fs::write(&target, &text).unwrap();
         let out = run("fs.tail", json!({"path": target, "lines": 3})).await;
         assert!(out.ok, "{}", out.error);
         assert_eq!(
@@ -376,11 +376,11 @@ mod tests {
     #[tokio::test]
     async fn tree_returns_entries_with_cap() {
         let dir = tempfile::tempdir().unwrap();
-        for i in 0..10 {
-            let sub = dir.path().join(format!("sub-{i}"));
+        for directory_index in 0..10 {
+            let sub = dir.path().join(format!("sub-{directory_index}"));
             fs::create_dir_all(&sub).unwrap();
-            for j in 0..5 {
-                fs::write(sub.join(format!("f-{j}.txt")), "x").unwrap();
+            for file_index in 0..5 {
+                fs::write(sub.join(format!("f-{file_index}.txt")), "x").unwrap();
             }
         }
         let out = run(
@@ -452,16 +452,16 @@ mod tests {
         fs::write(dir.path().join("small.txt"), vec![0u8; 10]).unwrap();
         let out = run("fs.du", json!({"path": dir.path()})).await;
         assert!(out.ok, "{}", out.error);
-        let r = &out.result;
-        assert_eq!(r["bytes"], json!(3010));
-        assert_eq!(r["files"], json!(2));
-        assert_eq!(r["dirs"], json!(2));
-        assert_eq!(r["truncated"], json!(false));
-        assert_eq!(r["entries"][0]["name"], json!("big"));
-        assert_eq!(r["entries"][0]["dir"], json!(true));
-        assert_eq!(r["entries"][0]["bytes"], json!(3000));
-        assert_eq!(r["entries"][1]["name"], json!("small.txt"));
-        assert_eq!(r["entries"][1]["dir"], json!(false));
+        let result = &out.result;
+        assert_eq!(result["bytes"], json!(3010));
+        assert_eq!(result["files"], json!(2));
+        assert_eq!(result["dirs"], json!(2));
+        assert_eq!(result["truncated"], json!(false));
+        assert_eq!(result["entries"][0]["name"], json!("big"));
+        assert_eq!(result["entries"][0]["dir"], json!(true));
+        assert_eq!(result["entries"][0]["bytes"], json!(3000));
+        assert_eq!(result["entries"][1]["name"], json!("small.txt"));
+        assert_eq!(result["entries"][1]["dir"], json!(false));
 
         let top = run("fs.du", json!({"path": dir.path(), "top": 1})).await;
         assert_eq!(top.result["entries"].as_array().unwrap().len(), 1);
@@ -528,9 +528,9 @@ mod tests {
     fn local_path_rejects_streams_and_device_names() {
         assert_eq!(local_path("fs.read", " C:/a/./b ").unwrap(), "C:\\a\\b");
         assert!(local_path("fs.read", "C:\\a\\..\\..\\b").is_ok());
-        let e = local_path("fs.read", "C:\\Users\\x\\.ssh\\id_rsa::$DATA").unwrap_err();
+        let error_result = local_path("fs.read", "C:\\Users\\x\\.ssh\\id_rsa::$DATA").unwrap_err();
         assert_eq!(
-            e.message,
+            error_result.message,
             "fs.read: ':' is only allowed after the drive letter"
         );
         for dev in [
@@ -542,9 +542,9 @@ mod tests {
             "CONIN$",
             "com\u{b9}",
         ] {
-            let e = local_path("fs.read", &format!("C:\\temp\\{dev}")).unwrap_err();
+            let error_result = local_path("fs.read", &format!("C:\\temp\\{dev}")).unwrap_err();
             assert_eq!(
-                e.message,
+                error_result.message,
                 format!("fs.read: {dev} is a reserved device name")
             );
         }
@@ -558,7 +558,7 @@ mod tests {
 
     #[test]
     fn the_secret_list_matches_after_normalising() {
-        for p in [
+        for path in [
             "C:\\Windows\\System32\\config\\SAM",
             "c:/windows/system32/CONFIG/system",
             "D:\\WINDOWS\\System32\\Config\\SECURITY",
@@ -593,9 +593,9 @@ mod tests {
             "C:\\ProgramData\\ssh\\ssh_host_ed25519_key",
             "C:\\ProgramData\\ssh\\ssh_host_rsa_key.pub",
         ] {
-            assert!(is_secret_path(p), "{p} was allowed");
+            assert!(is_secret_path(path), "{path} was allowed");
         }
-        for p in [
+        for path in [
             "C:\\Users\\bob\\Documents\\notes.txt",
             "C:\\Windows\\System32\\drivers\\etc\\hosts",
             "C:\\Windows\\Logs\\CBS\\CBS.log",
@@ -604,7 +604,7 @@ mod tests {
             "C:\\Windows\\System32\\configuration.txt",
             "C:\\ProgramData\\ssh\\logs\\sshd.log",
         ] {
-            assert!(!is_secret_path(p), "{p} was blocked");
+            assert!(!is_secret_path(path), "{path} was blocked");
         }
     }
 
@@ -615,10 +615,10 @@ mod tests {
         fs::create_dir(&ssh).unwrap();
         let key = ssh.join("id_rsa");
         fs::write(&key, "PRIVATE").unwrap();
-        let mut r = router();
-        super::super::fs_write::register(&mut r);
+        let mut router = router();
+        super::super::fs_write::register(&mut router);
         for kind in ["fs.read", "fs.head", "fs.tail", "fs.grep", "fs.download"] {
-            let out = r
+            let out = router
                 .dispatch(
                     Ctx::default(),
                     kind,
@@ -632,7 +632,7 @@ mod tests {
                 out.error
             );
             let upper = key.to_string_lossy().to_uppercase();
-            let out = r
+            let out = router
                 .dispatch(
                     Ctx::default(),
                     kind,
@@ -672,22 +672,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("plain");
         fs::create_dir(&dir).unwrap();
-        for i in 0..30 {
-            fs::write(dir.join(format!("f-{i:02}.txt")), "x").unwrap();
+        for index in 0..30 {
+            fs::write(dir.join(format!("f-{index:02}.txt")), "x").unwrap();
         }
         let cancel = tokio_util::sync::CancellationToken::new();
-        let a = args(json!({"path": dir, "pattern": "*.txt", "max_results": 2000}));
-        let out = search(&a, &cancel, 10).unwrap();
+        let parsed_args = args(json!({"path": dir, "pattern": "*.txt", "max_results": 2000}));
+        let out = search(&parsed_args, &cancel, 10).unwrap();
         assert_eq!(out["truncated"], json!(true));
         assert_eq!(out["visited"], json!(10));
         assert_eq!(out["count"], json!(9));
         assert_eq!(
             out["note"],
             json!(
-                "stopped after looking at 10 files and folders; search a smaller folder or lower max_depth"
+                "stopped after looking at 10 files and folders; \
+                 search a smaller folder or lower max_depth"
             )
         );
-        let full = search(&a, &cancel, SEARCH_VISIT_CAP).unwrap();
+        let full = search(&parsed_args, &cancel, SEARCH_VISIT_CAP).unwrap();
         assert_eq!(full["truncated"], json!(false));
         assert_eq!(full["count"], json!(30));
         assert!(full.get("note").is_none());
@@ -708,18 +709,20 @@ mod tests {
     }
 
     fn download_router() -> Router {
-        let mut r = Router::new();
-        super::super::fs_write::register(&mut r);
-        r
+        let mut router = Router::new();
+        super::super::fs_write::register(&mut router);
+        router
     }
 
-    async fn download_part(r: &Router, v: Value) -> crate::dispatch::Outcome {
-        r.dispatch(Ctx::default(), "fs.download", args(v)).await
+    async fn download_part(router: &Router, value: Value) -> crate::dispatch::Outcome {
+        router
+            .dispatch(Ctx::default(), "fs.download", args(value))
+            .await
     }
 
     fn patterned(len: usize) -> Vec<u8> {
         (0..len)
-            .map(|i| u8::try_from(i * 7 % 251).unwrap())
+            .map(|index| u8::try_from(index * 7 % 251).unwrap())
             .collect()
     }
 
@@ -737,9 +740,9 @@ mod tests {
         fs::write(&path, &data).unwrap();
         let size = crate::util::count_u64(data.len());
         let mtime = fmt_time(fs::metadata(&path).unwrap().modified().unwrap());
-        let r = download_router();
+        let router = download_router();
 
-        let first = download_part(&r, json!({"path": path, "offset": 0})).await;
+        let first = download_part(&router, json!({"path": path, "offset": 0})).await;
         assert!(first.ok, "{}", first.error);
         assert_eq!(decode(&first), &data[..crate::util::size_usize(CHUNK_CAP)]);
         assert_eq!(first.result["offset"], json!(0));
@@ -748,20 +751,24 @@ mod tests {
         assert!(first.result.get("sha256").is_none());
 
         let mid_at = 4 * 1024 * 1024 + 5;
-        let mid = download_part(&r, json!({"path": path, "offset": mid_at, "length": 1000})).await;
+        let mid = download_part(
+            &router,
+            json!({"path": path, "offset": mid_at, "length": 1000}),
+        )
+        .await;
         assert!(mid.ok, "{}", mid.error);
         assert_eq!(decode(&mid), &data[mid_at..mid_at + 1000]);
         assert_eq!(mid.result["eof"], json!(false));
 
         let end_at = data.len() - 100;
-        let end = download_part(&r, json!({"path": path, "offset": end_at})).await;
+        let end = download_part(&router, json!({"path": path, "offset": end_at})).await;
         assert!(end.ok, "{}", end.error);
         assert_eq!(decode(&end), &data[end_at..]);
         assert_eq!(end.result["length"], json!(100));
         assert_eq!(end.result["eof"], json!(true));
         assert_eq!(end.result["sha256"], json!(hex(&Sha256::digest(&data))));
 
-        let at_end = download_part(&r, json!({"path": path, "offset": size})).await;
+        let at_end = download_part(&router, json!({"path": path, "offset": size})).await;
         assert!(at_end.ok, "{}", at_end.error);
         assert_eq!(at_end.result["length"], json!(0));
         assert_eq!(at_end.result["eof"], json!(true));
@@ -775,7 +782,7 @@ mod tests {
         let mut joined = Vec::new();
         let mut offset = 0u64;
         loop {
-            let part = download_part(&r, json!({"path": path, "offset": offset})).await;
+            let part = download_part(&router, json!({"path": path, "offset": offset})).await;
             assert!(part.ok, "{}", part.error);
             joined.extend(decode(&part));
             offset += part.result["length"].as_u64().unwrap();
@@ -849,8 +856,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let small = dir.path().join("b.txt");
         fs::write(&small, "hi").unwrap();
-        let r = download_router();
-        let out = download_part(&r, json!({"path": small})).await;
+        let router = download_router();
+        let out = download_part(&router, json!({"path": small})).await;
         assert!(out.ok, "{}", out.error);
         assert_eq!(out.result["base64"], json!("aGk="));
         assert_eq!(
@@ -864,12 +871,13 @@ mod tests {
 
         let big = dir.path().join("big.bin");
         fs::write(&big, patterned(8 * 1024 * 1024 + 1)).unwrap();
-        let out = download_part(&r, json!({"path": big})).await;
+        let out = download_part(&router, json!({"path": big})).await;
         assert!(!out.ok);
         assert_eq!(
             out.error,
             format!(
-                "fs.download: {} is 8.0 MiB, over the 8 MiB limit. Download it in parts with offset and length.",
+                "fs.download: {} is 8.0 MiB, over the 8 MiB limit. \
+                 Download it in parts with offset and length.",
                 big.to_string_lossy()
             )
         );

@@ -1,19 +1,19 @@
-fn decode_rune(b: &[u8]) -> (char, usize) {
-    if b.is_empty() {
+fn decode_rune(bytes: &[u8]) -> (char, usize) {
+    if bytes.is_empty() {
         return ('\u{FFFD}', 0);
     }
-    let want = match b[0] {
+    let want = match bytes[0] {
         0x00..=0x7F => 1,
         0xC2..=0xDF => 2,
         0xE0..=0xEF => 3,
         0xF0..=0xF4 => 4,
         _ => return ('\u{FFFD}', 1),
     };
-    if b.len() >= want
-        && let Ok(s) = std::str::from_utf8(&b[..want])
-        && let Some(c) = s.chars().next()
+    if bytes.len() >= want
+        && let Ok(text) = std::str::from_utf8(&bytes[..want])
+        && let Some(character) = text.chars().next()
     {
-        return (c, want);
+        return (character, want);
     }
     ('\u{FFFD}', 1)
 }
@@ -30,29 +30,29 @@ pub(crate) fn glob_match(pattern: &str, name: &str) -> Result<bool, &'static str
             return Ok(!name.contains(&b'\\'));
         }
         let first = match_chunk(chunk, name);
-        if let Ok(Some(t)) = first
-            && (t.is_empty() || !pattern.is_empty())
+        if let Ok(Some(tail)) = first
+            && (tail.is_empty() || !pattern.is_empty())
         {
-            name = t;
+            name = tail;
             continue;
         }
         first?;
         if star {
-            let mut i = 0;
-            while i < name.len() && name[i] != b'\\' {
-                match match_chunk(chunk, &name[i + 1..]) {
-                    Ok(Some(t)) => {
-                        if pattern.is_empty() && !t.is_empty() {
-                            i += 1;
+            let mut index = 0;
+            while index < name.len() && name[index] != b'\\' {
+                match match_chunk(chunk, &name[index + 1..]) {
+                    Ok(Some(tail)) => {
+                        if pattern.is_empty() && !tail.is_empty() {
+                            index += 1;
                             continue;
                         }
-                        name = t;
+                        name = tail;
                         continue 'pattern;
                     }
                     Ok(None) => {}
-                    Err(e) => return Err(e),
+                    Err(err) => return Err(err),
                 }
-                i += 1;
+                index += 1;
             }
         }
         while !pattern.is_empty() {
@@ -72,47 +72,50 @@ fn scan_chunk(mut pattern: &[u8]) -> (bool, &[u8], &[u8]) {
         star = true;
     }
     let mut inrange = false;
-    let mut i = 0;
-    while i < pattern.len() {
-        match pattern[i] {
+    let mut index = 0;
+    while index < pattern.len() {
+        match pattern[index] {
             b'[' => inrange = true,
             b']' => inrange = false,
             b'*' if !inrange => break,
             _ => {}
         }
-        i += 1;
+        index += 1;
     }
-    (star, &pattern[..i], &pattern[i..])
+    (star, &pattern[..index], &pattern[index..])
 }
 
 fn get_esc(chunk: &[u8]) -> Result<(char, &[u8]), &'static str> {
     if chunk.is_empty() || chunk[0] == b'-' || chunk[0] == b']' {
         return Err(BAD_PATTERN);
     }
-    let (r, n) = decode_rune(chunk);
-    if r == '\u{FFFD}' && n == 1 {
+    let (rune, width) = decode_rune(chunk);
+    if rune == '\u{FFFD}' && width == 1 {
         return Err(BAD_PATTERN);
     }
-    let rest = &chunk[n..];
+    let rest = &chunk[width..];
     if rest.is_empty() {
         return Err(BAD_PATTERN);
     }
-    Ok((r, rest))
+    Ok((rune, rest))
 }
 
-fn match_chunk<'a>(mut chunk: &[u8], mut s: &'a [u8]) -> Result<Option<&'a [u8]>, &'static str> {
+fn match_chunk<'a>(
+    mut chunk: &[u8],
+    mut slice: &'a [u8],
+) -> Result<Option<&'a [u8]>, &'static str> {
     let mut failed = false;
     while !chunk.is_empty() {
-        if !failed && s.is_empty() {
+        if !failed && slice.is_empty() {
             failed = true;
         }
         match chunk[0] {
             b'[' => {
-                let mut r = '\u{FFFD}';
+                let mut rune = '\u{FFFD}';
                 if !failed {
-                    let (c, n) = decode_rune(s);
-                    r = c;
-                    s = &s[n..];
+                    let (character, width) = decode_rune(slice);
+                    rune = character;
+                    slice = &slice[width..];
                 }
                 chunk = &chunk[1..];
                 let mut negated = false;
@@ -131,11 +134,11 @@ fn match_chunk<'a>(mut chunk: &[u8], mut s: &'a [u8]) -> Result<Option<&'a [u8]>
                     chunk = rest;
                     let mut hi = lo;
                     if chunk[0] == b'-' {
-                        let (h, rest) = get_esc(&chunk[1..])?;
-                        hi = h;
+                        let (high_value, rest) = get_esc(&chunk[1..])?;
+                        hi = high_value;
                         chunk = rest;
                     }
-                    if lo <= r && r <= hi {
+                    if lo <= rune && rune <= hi {
                         matched = true;
                     }
                     nrange += 1;
@@ -146,20 +149,20 @@ fn match_chunk<'a>(mut chunk: &[u8], mut s: &'a [u8]) -> Result<Option<&'a [u8]>
             }
             b'?' => {
                 if !failed {
-                    if s[0] == b'\\' {
+                    if slice[0] == b'\\' {
                         failed = true;
                     }
-                    let (_, n) = decode_rune(s);
-                    s = &s[n..];
+                    let (_, width) = decode_rune(slice);
+                    slice = &slice[width..];
                 }
                 chunk = &chunk[1..];
             }
             _ => {
                 if !failed {
-                    if chunk[0] != s[0] {
+                    if chunk[0] != slice[0] {
                         failed = true;
                     }
-                    s = &s[1..];
+                    slice = &slice[1..];
                 }
                 chunk = &chunk[1..];
             }
@@ -168,5 +171,5 @@ fn match_chunk<'a>(mut chunk: &[u8], mut s: &'a [u8]) -> Result<Option<&'a [u8]>
     if failed {
         return Ok(None);
     }
-    Ok(Some(s))
+    Ok(Some(slice))
 }

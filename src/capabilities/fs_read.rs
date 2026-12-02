@@ -26,14 +26,14 @@ pub(crate) fn go_lossy(bytes: &[u8]) -> String {
     let mut rest = bytes;
     loop {
         match std::str::from_utf8(rest) {
-            Ok(s) => {
-                out.push_str(s);
+            Ok(text) => {
+                out.push_str(text);
                 return out;
             }
-            Err(e) => {
-                let valid = e.valid_up_to();
+            Err(utf8_err) => {
+                let valid = utf8_err.valid_up_to();
                 out.push_str(std::str::from_utf8(&rest[..valid]).unwrap_or(""));
-                let bad = e.error_len().unwrap_or(rest.len() - valid);
+                let bad = utf8_err.error_len().unwrap_or(rest.len() - valid);
                 for _ in 0..bad {
                     out.push('\u{FFFD}');
                 }
@@ -67,7 +67,7 @@ fn chunk_arg(args: &Args, key: &str, min: i64, missing: u64) -> Result<u64, Hand
         return Ok(missing);
     }
     match int_arg(args, key) {
-        Some(n) if n >= min => Ok(crate::util::positive_u64(n)),
+        Some(number) if number >= min => Ok(crate::util::positive_u64(number)),
         _ => Err(err(format!("fs.download: '{key}' must be {min} or more"))),
     }
 }
@@ -79,14 +79,16 @@ fn download_chunk(args: &Args, cancel: &tokio_util::sync::CancellationToken) -> 
     let offset = chunk_arg(args, "offset", 0, 0)?;
     let length = chunk_arg(args, "length", 1, CHUNK_CAP)?.min(CHUNK_CAP);
 
-    let info = stat(&path).map_err(|e| read_err(kind, "GetFileAttributesEx", &path, &e))?;
+    let info =
+        stat(&path).map_err(|io_err| read_err(kind, "GetFileAttributesEx", &path, &io_err))?;
     if info.dir {
         return Err(err(format!("{kind}: {path} is a folder, not a file")));
     }
-    let mut f = fs::File::open(&path).map_err(|e| read_err(kind, "open", &path, &e))?;
-    let md = f
+    let mut file =
+        fs::File::open(&path).map_err(|io_err| read_err(kind, "open", &path, &io_err))?;
+    let md = file
         .metadata()
-        .map_err(|e| read_err(kind, "open", &path, &e))?;
+        .map_err(|io_err| read_err(kind, "open", &path, &io_err))?;
     let size = md.len();
     let mtime = md.modified().unwrap_or(UNIX_EPOCH);
     if offset > size {
@@ -96,15 +98,15 @@ fn download_chunk(args: &Args, cancel: &tokio_util::sync::CancellationToken) -> 
     }
     let want = length.min(size - offset);
     let mut buf = vec![0u8; crate::util::size_usize(want)];
-    f.seek(SeekFrom::Start(offset))
-        .and_then(|_| f.read_exact(&mut buf))
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(&mut buf))
+        .map_err(|io_err| {
+            if io_err.kind() == io::ErrorKind::UnexpectedEof {
                 err(format!(
                     "{kind}: {path} got shorter while it was being read"
                 ))
             } else {
-                path_err("read", &path, &e)
+                path_err("read", &path, &io_err)
             }
         })?;
     let eof = offset + want >= size;
@@ -120,31 +122,31 @@ fn download_chunk(args: &Args, cancel: &tokio_util::sync::CancellationToken) -> 
     });
     if eof {
         drop(buf);
-        out["sha256"] = Value::String(hash_file(&mut f, &path, cancel)?);
+        out["sha256"] = Value::String(hash_file(&mut file, &path, cancel)?);
     }
     Ok(out)
 }
 
 fn hash_file(
-    f: &mut fs::File,
+    file: &mut fs::File,
     path: &str,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<String, HandlerError> {
-    f.seek(SeekFrom::Start(0))
-        .map_err(|e| path_err("read", path, &e))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|io_err| path_err("read", path, &io_err))?;
     let mut hasher = Sha256::new();
     let mut block = vec![0u8; 1 << 20];
     loop {
         if cancel.is_cancelled() {
             return Err(err("command cancelled"));
         }
-        let n = match f.read(&mut block) {
+        let bytes_read = match file.read(&mut block) {
             Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(path_err("read", path, &e)),
+            Ok(bytes_read) => bytes_read,
+            Err(io_err) if io_err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(io_err) => return Err(path_err("read", path, &io_err)),
         };
-        hasher.update(&block[..n]);
+        hasher.update(&block[..bytes_read]);
     }
     Ok(hex(&hasher.finalize()))
 }
@@ -153,7 +155,8 @@ fn read_file(kind: &str, args: &Args) -> CapResult {
     let path = local_path(kind, &str_arg(args, "path").unwrap_or_default())?;
     guard_read_path(kind, &path)?;
 
-    let info = stat(&path).map_err(|e| read_err(kind, "GetFileAttributesEx", &path, &e))?;
+    let info =
+        stat(&path).map_err(|io_err| read_err(kind, "GetFileAttributesEx", &path, &io_err))?;
     if info.dir {
         return Err(err(format!("{kind}: {path} is a folder, not a file")));
     }
@@ -171,13 +174,14 @@ fn read_file(kind: &str, args: &Args) -> CapResult {
         )));
     }
 
-    let mut f = fs::File::open(&path).map_err(|e| read_err(kind, "open", &path, &e))?;
+    let mut file =
+        fs::File::open(&path).map_err(|io_err| read_err(kind, "open", &path, &io_err))?;
     let mut buf = vec![0u8; crate::util::size_usize(info.size)];
-    f.read_exact(&mut buf).map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof {
+    file.read_exact(&mut buf).map_err(|io_err| {
+        if io_err.kind() == io::ErrorKind::UnexpectedEof {
             err("unexpected EOF")
         } else {
-            err(e.to_string())
+            err(io_err.to_string())
         }
     })?;
 

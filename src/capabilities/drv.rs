@@ -3,9 +3,14 @@ use crate::dispatch::{Args, CapResult, Ctx, HandlerError, Router, handler};
 use super::proc::{bool_arg, fill};
 use super::pwsh_out::{json_script_handler, run_pwsh_json};
 
-const LIST: &str = r"Get-CimInstance Win32_PnpSignedDriver | Select-Object DeviceName,DeviceClass,DriverVersion,DriverDate,Manufacturer,Signer,InfName | ConvertTo-Json -Compress";
+const LIST: &str = concat!(
+    r"Get-CimInstance Win32_PnpSignedDriver | ",
+    r"Select-Object DeviceName,DeviceClass,DriverVersion,DriverDate,",
+    r"Manufacturer,Signer,InfName | ConvertTo-Json -Compress",
+);
 
-const PROBLEMS_TEMPLATE: &str = r"
+const PROBLEMS_TEMPLATE: &str = concat!(
+    r"
 $includeAbsent = @@ABSENT@@
 $meaning = @{
     1 = 'Not configured correctly'
@@ -47,8 +52,12 @@ $meaning = @{
     54 = 'Device failed and is resetting'
     56 = 'Still being set up'
 }
-$devices = if ($includeAbsent) { Get-PnpDevice -ErrorAction SilentlyContinue } else { Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue }
-$rows = @($devices | Where-Object { $_.Status -ne 'OK' } | Sort-Object Class, FriendlyName | ForEach-Object {
+",
+    r"$devices = if ($includeAbsent) { Get-PnpDevice -ErrorAction SilentlyContinue } ",
+    r"else { Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue }
+",
+    r"$rows = @($devices | Where-Object { $_.Status -ne 'OK' } | ",
+    r"Sort-Object Class, FriendlyName | ForEach-Object {
     $code = [int]$_.ConfigManagerErrorCode
     [ordered]@{
         name = [string]$_.FriendlyName
@@ -67,11 +76,12 @@ $rows = @($devices | Where-Object { $_.Status -ne 'OK' } | Sort-Object Class, Fr
     count = $rows.Count
     devices = $rows
 } | ConvertTo-Json -Compress -Depth 4
-";
+",
+);
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/drv.json"),
         vec![
             ("drv.list", json_script_handler(LIST)),
@@ -103,10 +113,10 @@ mod tests {
 
     #[test]
     fn registers_the_driver_kinds() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["drv.list", "drv.problems"]);
-        let spec = r.spec_for("drv.problems").unwrap();
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["drv.list", "drv.problems"]);
+        let spec = router.spec_for("drv.problems").unwrap();
         assert!(!spec.risky && spec.default_timeout_ms > 0);
     }
 
@@ -114,11 +124,11 @@ mod tests {
     fn problems_script_defaults_to_present_devices() {
         let script = problems_script(&Args::new());
         assert!(script.contains("$includeAbsent = $false"));
-        let a = json!({"include_absent": true})
+        let raw_args = json!({"include_absent": true})
             .as_object()
             .cloned()
             .unwrap();
-        assert!(problems_script(&a).contains("$includeAbsent = $true"));
+        assert!(problems_script(&raw_args).contains("$includeAbsent = $true"));
         assert!(!script.contains("@@"));
         assert!(script.contains("52 = 'Driver signature cannot be verified'"));
     }

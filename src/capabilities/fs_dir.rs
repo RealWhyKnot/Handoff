@@ -24,23 +24,23 @@ pub(super) const DU_ENTRY_CAP: i64 = 1_000_000;
 pub(super) fn fs_ls(args: &Args) -> CapResult {
     let path = local_path("fs.ls", &str_arg(args, "path").unwrap_or_default())?;
 
-    let rd = fs::read_dir(&path).map_err(|e| {
+    let rd = fs::read_dir(&path).map_err(|io_err| {
         if Path::new(&path).is_file() {
             err(format!("fs.ls: {path} is a file, not a folder"))
         } else {
-            let cause = fs::metadata(&path).err().unwrap_or(e);
+            let cause = fs::metadata(&path).err().unwrap_or(io_err);
             read_err("fs.ls", "open", &path, &cause)
         }
     })?;
     let mut items: Vec<(String, fs::DirEntry)> = Vec::new();
     for ent in rd {
         let ent = match ent {
-            Ok(e) => e,
-            Err(e) => return Err(path_err("Readdir", &path, &e)),
+            Ok(entry) => entry,
+            Err(io_err) => return Err(path_err("Readdir", &path, &io_err)),
         };
         items.push((ent.file_name().to_string_lossy().into_owned(), ent));
     }
-    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items.sort_by(|left, right| left.0.cmp(&right.0));
     let mut out = Vec::with_capacity(items.len());
     for (name, ent) in &items {
         let Ok(md) = ent.metadata() else { continue };
@@ -59,7 +59,8 @@ pub(super) fn fs_ls(args: &Args) -> CapResult {
 pub(super) fn fs_stat(args: &Args) -> CapResult {
     let path = local_path("fs.stat", &str_arg(args, "path").unwrap_or_default())?;
 
-    let info = lstat(&path).map_err(|e| read_err("fs.stat", "GetFileAttributesEx", &path, &e))?;
+    let info = lstat(&path)
+        .map_err(|io_err| read_err("fs.stat", "GetFileAttributesEx", &path, &io_err))?;
     let mut target = String::new();
     if info.symlink
         && let Ok(dest) = fs::read_link(&path)
@@ -84,7 +85,8 @@ pub(super) fn fs_tree(args: &Args) -> CapResult {
     let max_depth = int_arg(args, "max_depth").unwrap_or(3).clamp(1, 8);
     let max_entries = int_arg(args, "max_entries").unwrap_or(500).clamp(50, 5000);
 
-    let root = stat(&path).map_err(|e| read_err("fs.tree", "GetFileAttributesEx", &path, &e))?;
+    let root =
+        stat(&path).map_err(|io_err| read_err("fs.tree", "GetFileAttributesEx", &path, &io_err))?;
     if !root.dir {
         return Err(err(format!("fs.tree: {path:?} is not a directory")));
     }
@@ -145,7 +147,8 @@ pub(super) fn fs_du(args: &Args, cancel: &tokio_util::sync::CancellationToken) -
         .unwrap_or(500_000)
         .clamp(1000, DU_ENTRY_CAP);
 
-    let root = stat(&path).map_err(|e| read_err("fs.du", "GetFileAttributesEx", &path, &e))?;
+    let root =
+        stat(&path).map_err(|io_err| read_err("fs.du", "GetFileAttributesEx", &path, &io_err))?;
     if !root.dir {
         return Err(err(format!("fs.du: {path:?} is not a directory")));
     }
@@ -172,7 +175,7 @@ pub(super) fn fs_du(args: &Args, cancel: &tokio_util::sync::CancellationToken) -
         if node.is_dir {
             dirs += 1;
         } else {
-            let size = node.info.as_ref().map_or(0, |i| i.size);
+            let size = node.info.as_ref().map_or(0, |info| info.size);
             bytes += size;
             files += 1;
             child.bytes += size;
@@ -182,18 +185,24 @@ pub(super) fn fs_du(args: &Args, cancel: &tokio_util::sync::CancellationToken) -
     });
 
     let mut rows: Vec<(String, DuChild)> = children.into_iter().collect();
-    rows.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then_with(|| a.0.cmp(&b.0)));
-    let rest: u64 = rows.iter().skip(top).map(|(_, c)| c.bytes).sum();
+    rows.sort_by(|left, right| {
+        right
+            .1
+            .bytes
+            .cmp(&left.1.bytes)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    let rest: u64 = rows.iter().skip(top).map(|(_, child)| child.bytes).sum();
     let entries: Vec<Value> = rows
         .iter()
         .take(top)
-        .map(|(name, c)| {
+        .map(|(name, child)| {
             json!({
                 "name": name,
                 "path": go_join(&path, name),
-                "dir": c.dir,
-                "bytes": c.bytes,
-                "files": c.files,
+                "dir": child.dir,
+                "bytes": child.bytes,
+                "files": child.files,
             })
         })
         .collect();

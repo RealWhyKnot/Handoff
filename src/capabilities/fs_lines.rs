@@ -23,29 +23,29 @@ mod tests {
     use std::io::{BufWriter, Write};
     use std::path::Path;
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
-    async fn run(kind: &str, v: Value) -> Outcome {
-        let mut r = Router::new();
-        super::super::fs::register(&mut r);
-        r.dispatch(Ctx::default(), kind, args(v)).await
+    async fn run(kind: &str, value: Value) -> Outcome {
+        let mut router = Router::new();
+        super::super::fs::register(&mut router);
+        router.dispatch(Ctx::default(), kind, args(value)).await
     }
 
-    fn lines(o: &Outcome) -> Vec<String> {
-        o.result["lines"]
+    fn lines(outcome: &Outcome) -> Vec<String> {
+        outcome.result["lines"]
             .as_array()
-            .unwrap_or_else(|| panic!("no lines: {} {}", o.error, o.result))
+            .unwrap_or_else(|| panic!("no lines: {} {}", outcome.error, outcome.result))
             .iter()
-            .map(|v| v.as_str().unwrap().to_string())
+            .map(|value| value.as_str().unwrap().to_string())
             .collect()
     }
 
     fn write(dir: &Path, name: &str, bytes: &[u8]) -> String {
-        let p = dir.join(name);
-        fs::write(&p, bytes).unwrap();
-        p.to_string_lossy().into_owned()
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
     }
 
     fn utf16(text: &str, le: bool) -> Vec<u8> {
@@ -54,14 +54,18 @@ mod tests {
         } else {
             vec![0xFE, 0xFF]
         };
-        for u in text.encode_utf16() {
-            out.extend_from_slice(&if le { u.to_le_bytes() } else { u.to_be_bytes() });
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&if le {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            });
         }
         out
     }
 
-    fn big_line(i: u64) -> String {
-        format!("line {i:08} the quick brown fox jumps over the lazy dog 0123456789")
+    fn big_line(number: u64) -> String {
+        format!("line {number:08} the quick brown fox jumps over the lazy dog 0123456789")
     }
 
     #[tokio::test]
@@ -70,9 +74,9 @@ mod tests {
         let path = dir.path().join("big.log");
         let total = 800_000u64;
         {
-            let mut w = BufWriter::new(fs::File::create(&path).unwrap());
-            for i in 1..=total {
-                writeln!(w, "{}", big_line(i)).unwrap();
+            let mut writer = BufWriter::new(fs::File::create(&path).unwrap());
+            for index in 1..=total {
+                writeln!(writer, "{}", big_line(index)).unwrap();
             }
         }
         assert!(fs::metadata(&path).unwrap().len() >= 50 * 1024 * 1024);
@@ -339,8 +343,8 @@ mod tests {
     #[tokio::test]
     async fn match_cap_still_counts_every_match() {
         let dir = tempfile::tempdir().unwrap();
-        let body: String = (1..=50).fold(String::new(), |mut out, i| {
-            write!(out, "hit {i}\nmiss\n").expect("writing to a String cannot fail");
+        let body: String = (1..=50).fold(String::new(), |mut out, index| {
+            write!(out, "hit {index}\nmiss\n").expect("writing to a String cannot fail");
             out
         });
         let path = write(dir.path(), "hits.txt", body.as_bytes());
@@ -370,11 +374,11 @@ mod tests {
     async fn overlapping_context_is_merged() {
         let dir = tempfile::tempdir().unwrap();
         let body: String = (1..=20)
-            .map(|i| {
-                if i == 5 || i == 7 || i == 15 {
-                    format!("hit {i}\n")
+            .map(|index| {
+                if index == 5 || index == 7 || index == 15 {
+                    format!("hit {index}\n")
                 } else {
-                    format!("x{i}\n")
+                    format!("x{index}\n")
                 }
             })
             .collect();
@@ -435,17 +439,17 @@ mod tests {
         let path = write(dir.path(), "c.txt", b"one\ntwo\nthree\n");
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let g = grep(&args(json!({"path": path, "text": "o"})), &cancel).unwrap();
-        assert_eq!(g["lines_scanned"], json!(0));
-        assert_eq!(g["truncated"], json!(true));
-        assert_eq!(g["note"], json!(CANCELLED));
-        let r = range(&args(json!({"path": path, "start_line": 1})), &cancel).unwrap();
-        assert_eq!(r["truncated"], json!(true));
-        assert_eq!(r["eof"], json!(false));
-        assert_eq!(r["note"], json!(CANCELLED));
-        let t = tail(&args(json!({"path": path})), &cancel).unwrap();
-        assert_eq!(t["line_count"], json!(0));
-        assert_eq!(t["note"], json!(CANCELLED));
+        let grep_result = grep(&args(json!({"path": path, "text": "o"})), &cancel).unwrap();
+        assert_eq!(grep_result["lines_scanned"], json!(0));
+        assert_eq!(grep_result["truncated"], json!(true));
+        assert_eq!(grep_result["note"], json!(CANCELLED));
+        let range_result = range(&args(json!({"path": path, "start_line": 1})), &cancel).unwrap();
+        assert_eq!(range_result["truncated"], json!(true));
+        assert_eq!(range_result["eof"], json!(false));
+        assert_eq!(range_result["note"], json!(CANCELLED));
+        let tail_result = tail(&args(json!({"path": path})), &cancel).unwrap();
+        assert_eq!(tail_result["line_count"], json!(0));
+        assert_eq!(tail_result["note"], json!(CANCELLED));
     }
 
     #[tokio::test]
@@ -457,9 +461,9 @@ mod tests {
             ("fs.head", json!({})),
             ("fs.tail", json!({})),
         ] {
-            let mut a = extra.as_object().cloned().unwrap();
-            a.insert("path".into(), json!(secret));
-            let out = run(kind, Value::Object(a)).await;
+            let mut payload = extra.as_object().cloned().unwrap();
+            payload.insert("path".into(), json!(secret));
+            let out = run(kind, Value::Object(payload)).await;
             assert!(!out.ok, "{kind}");
             assert!(
                 out.error.contains("can hold passwords or keys"),

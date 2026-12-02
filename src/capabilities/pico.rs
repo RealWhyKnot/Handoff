@@ -21,11 +21,11 @@ const FAMILIES: [&str; 6] = [
 
 const CPUS: [&str; 2] = ["arm", "riscv"];
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     let specs: Vec<Spec> = serde_json::from_str(include_str!("specs/pico.json"))
         .expect("embedded capability specs are valid JSON");
     for spec in specs {
-        let h = match spec.kind.as_str() {
+        let handler_fn = match spec.kind.as_str() {
             "pico.list" => handler(pico_list),
             "pico.info" => handler(pico_info),
             "pico.bootsel" => handler(pico_bootsel),
@@ -35,7 +35,7 @@ pub fn register(r: &mut Router) {
             "pico.reset" => handler(pico_reset),
             other => panic!("no handler for {other}"),
         };
-        r.register_spec(spec, h);
+        router.register_spec(spec, handler_fn);
     }
 }
 
@@ -64,12 +64,12 @@ fn exit_text(status: std::process::ExitStatus) -> String {
 
 async fn run_picotool(cancel: &CancellationToken, args: &[String]) -> Run {
     let pt = match picotool::path() {
-        Ok(p) => p,
-        Err(e) => return Run::failed(e),
+        Ok(path) => path,
+        Err(err) => return Run::failed(err),
     };
     let _slot = match crate::capabilities::pwsh::process_slot(cancel).await {
-        Ok(s) => s,
-        Err(f) => return Run::failed(f.message),
+        Ok(slot) => slot,
+        Err(failure) => return Run::failed(failure.message),
     };
     let child = Command::new(&pt)
         .args(args)
@@ -79,30 +79,30 @@ async fn run_picotool(cancel: &CancellationToken, args: &[String]) -> Run {
         .kill_on_drop(true)
         .spawn();
     let child = match child {
-        Ok(c) => c,
-        Err(e) => return Run::failed(e.to_string()),
+        Ok(child) => child,
+        Err(err) => return Run::failed(err.to_string()),
     };
     let output = tokio::select! {
         out = child.wait_with_output() => out,
         () = cancel.cancelled() => return Run::failed("signal: killed".to_string()),
     };
     match output {
-        Ok(o) => Run {
-            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-            error: if o.status.success() {
+        Ok(out) => Run {
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            error: if out.status.success() {
                 None
             } else {
-                Some(exit_text(o.status))
+                Some(exit_text(out.status))
             },
         },
-        Err(e) => Run::failed(e.to_string()),
+        Err(err) => Run::failed(err.to_string()),
     }
 }
 
 fn pico_string_arg(args: &Args, key: &str) -> String {
     match args.get(key) {
-        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::String(text)) => text.trim().to_string(),
         _ => String::new(),
     }
 }
@@ -165,19 +165,19 @@ fn family_option(cmd: &mut Vec<String>, args: &Args, kind: &str) -> Result<(), H
     Ok(())
 }
 
-fn go_quote(s: &str) -> String {
+fn go_quote(raw: &str) -> String {
     let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
+    for character in raw.chars() {
+        match character {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if u32::from(c) < 0x20 || u32::from(c) == 0x7f => {
-                let _ = write!(out, "\\x{:02x}", u32::from(c));
+            character if u32::from(character) < 0x20 || u32::from(character) == 0x7f => {
+                let _ = write!(out, "\\x{:02x}", u32::from(character));
             }
-            c => out.push(c),
+            character => out.push(character),
         }
     }
     out.push('"');
@@ -240,7 +240,8 @@ async fn pico_bootsel(ctx: Ctx, args: Args) -> CapResult {
     require_risk_consent(
         &ctx,
         "pico.bootsel",
-        "Reboots an attached Pico into BOOTSEL mode. Connected software may lose its current device connection.",
+        "Reboots an attached Pico into BOOTSEL mode. \
+         Connected software may lose its current device connection.",
     )
     .await?;
     let run = run_picotool(&ctx.cancel, &cmd).await;
@@ -255,7 +256,8 @@ async fn pico_flash(ctx: Ctx, args: Args) -> CapResult {
     require_risk_consent(
         &ctx,
         "pico.flash",
-        "Flashes firmware to an attached Pico from a UF2 file. Bad firmware can make the device stop working until it is reflashed.",
+        "Flashes firmware to an attached Pico from a UF2 file. \
+         Bad firmware can make the device stop working until it is reflashed.",
     )
     .await?;
     let run = run_picotool(&ctx.cancel, &cmd).await;
@@ -288,7 +290,8 @@ async fn pico_save(ctx: Ctx, args: Args) -> CapResult {
     require_risk_consent(
         &ctx,
         "pico.save",
-        "Writes a Pico flash dump to a file on this computer. Existing files may be replaced by picotool behavior.",
+        "Writes a Pico flash dump to a file on this computer. \
+         Existing files may be replaced by picotool behavior.",
     )
     .await?;
     let cmd = with_serial(
@@ -321,38 +324,38 @@ async fn pico_reset(ctx: Ctx, args: Args) -> CapResult {
 mod tests {
     use super::*;
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
-    }
-
-    fn v(parts: &[&str]) -> Vec<String> {
-        strings(parts)
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     #[test]
     fn with_serial_only_appends_when_non_empty() {
-        assert_eq!(with_serial(v(&["info", "-a"]), ""), v(&["info", "-a"]));
         assert_eq!(
-            with_serial(v(&["info", "-a"]), "E660583883278628"),
-            v(&["info", "-a", "--id", "E660583883278628"])
+            with_serial(strings(&["info", "-a"]), ""),
+            strings(&["info", "-a"])
+        );
+        assert_eq!(
+            with_serial(strings(&["info", "-a"]), "E660583883278628"),
+            strings(&["info", "-a", "--id", "E660583883278628"])
         );
     }
 
     #[test]
     fn string_arg_trims_and_defaults() {
-        let a = args(json!({"present": "  abc  ", "empty": "", "only_ws": "   ", "non_str": 42}));
-        assert_eq!(pico_string_arg(&a, "present"), "abc");
-        assert_eq!(pico_string_arg(&a, "missing"), "");
-        assert_eq!(pico_string_arg(&a, "empty"), "");
-        assert_eq!(pico_string_arg(&a, "only_ws"), "");
-        assert_eq!(pico_string_arg(&a, "non_str"), "");
+        let parsed =
+            args(json!({"present": "  abc  ", "empty": "", "only_ws": "   ", "non_str": 42}));
+        assert_eq!(pico_string_arg(&parsed, "present"), "abc");
+        assert_eq!(pico_string_arg(&parsed, "missing"), "");
+        assert_eq!(pico_string_arg(&parsed, "empty"), "");
+        assert_eq!(pico_string_arg(&parsed, "only_ws"), "");
+        assert_eq!(pico_string_arg(&parsed, "non_str"), "");
     }
 
     #[test]
     fn bootsel_args_defaults() {
         assert_eq!(
             pico_bootsel_args(&args(json!({}))).unwrap(),
-            v(&["reboot", "-f", "-u"])
+            strings(&["reboot", "-f", "-u"])
         );
     }
 
@@ -364,7 +367,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             got,
-            v(&[
+            strings(&[
                 "reboot", "-f", "-u", "-c", "riscv", "-g", "boot-a", "--id", "ABCD1234"
             ])
         );
@@ -378,7 +381,10 @@ mod tests {
 
     #[test]
     fn reset_args_defaults() {
-        assert_eq!(pico_reset_args(&args(json!({}))).unwrap(), v(&["reboot"]));
+        assert_eq!(
+            pico_reset_args(&args(json!({}))).unwrap(),
+            strings(&["reboot"])
+        );
     }
 
     #[test]
@@ -389,7 +395,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             got,
-            v(&["reboot", "-c", "arm", "-g", "0", "--id", "DEADBEEF"])
+            strings(&["reboot", "-c", "arm", "-g", "0", "--id", "DEADBEEF"])
         );
     }
 
@@ -409,7 +415,7 @@ mod tests {
     fn flash_args_defaults() {
         let (got, uf2) = pico_flash_args(&args(json!({"uf2_path": "C:\\fw\\app.uf2"}))).unwrap();
         assert_eq!(uf2, "C:\\fw\\app.uf2");
-        assert_eq!(got, v(&["load", "-fx", "C:\\fw\\app.uf2"]));
+        assert_eq!(got, strings(&["load", "-fx", "C:\\fw\\app.uf2"]));
     }
 
     #[test]
@@ -422,7 +428,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             got,
-            v(&[
+            strings(&[
                 "load",
                 "-fx",
                 "--family",
@@ -453,7 +459,7 @@ mod tests {
     fn verify_args_defaults() {
         let (got, path) = pico_verify_args(&args(json!({"file_path": "C:\\fw\\app.uf2"}))).unwrap();
         assert_eq!(path, "C:\\fw\\app.uf2");
-        assert_eq!(got, v(&["verify", "-f", "C:\\fw\\app.uf2"]));
+        assert_eq!(got, strings(&["verify", "-f", "C:\\fw\\app.uf2"]));
     }
 
     #[test]
@@ -466,7 +472,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             got,
-            v(&[
+            strings(&[
                 "verify",
                 "-f",
                 "--family",
@@ -495,10 +501,10 @@ mod tests {
 
     #[test]
     fn registers_all_kinds() {
-        let mut r = Router::new();
-        register(&mut r);
+        let mut router = Router::new();
+        register(&mut router);
         assert_eq!(
-            r.kinds(),
+            router.kinds(),
             vec![
                 "pico.bootsel",
                 "pico.flash",

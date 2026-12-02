@@ -46,62 +46,63 @@ impl Enc {
         }
     }
 
-    pub(super) fn is_char(self, u: &[u8], c: u8) -> bool {
+    pub(super) fn is_char(self, unit: &[u8], byte: u8) -> bool {
         match self {
-            Enc::Utf16Le => u[0] == c && u[1] == 0,
-            Enc::Utf16Be => u[0] == 0 && u[1] == c,
-            Enc::Utf8 | Enc::Utf8Bom => u[0] == c,
+            Enc::Utf16Le => unit[0] == byte && unit[1] == 0,
+            Enc::Utf16Be => unit[0] == 0 && unit[1] == byte,
+            Enc::Utf8 | Enc::Utf8Bom => unit[0] == byte,
         }
     }
 
-    fn find_newline(self, s: &[u8]) -> Option<usize> {
+    fn find_newline(self, slice: &[u8]) -> Option<usize> {
         if self.unit() == 1 {
-            return s.iter().position(|b| *b == b'\n');
+            return slice.iter().position(|byte| *byte == b'\n');
         }
-        s.as_chunks::<2>()
+        slice
+            .as_chunks::<2>()
             .0
             .iter()
-            .position(|u| self.is_char(u, b'\n'))
-            .map(|i| i * 2)
+            .position(|unit| self.is_char(unit, b'\n'))
+            .map(|index| index * 2)
     }
 
-    pub(super) fn decode(self, b: &[u8]) -> String {
+    pub(super) fn decode(self, bytes: &[u8]) -> String {
         match self {
-            Enc::Utf8 | Enc::Utf8Bom => go_lossy(b),
+            Enc::Utf8 | Enc::Utf8Bom => go_lossy(bytes),
             Enc::Utf16Le | Enc::Utf16Be => {
                 let le = self == Enc::Utf16Le;
-                let units = b.as_chunks::<2>().0.iter().map(|u| {
+                let units = bytes.as_chunks::<2>().0.iter().map(|unit| {
                     if le {
-                        u16::from_le_bytes([u[0], u[1]])
+                        u16::from_le_bytes([unit[0], unit[1]])
                     } else {
-                        u16::from_be_bytes([u[0], u[1]])
+                        u16::from_be_bytes([unit[0], unit[1]])
                     }
                 });
-                let mut s: String = char::decode_utf16(units)
-                    .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+                let mut text: String = char::decode_utf16(units)
+                    .map(|result| result.unwrap_or(char::REPLACEMENT_CHARACTER))
                     .collect();
-                if b.len() % 2 == 1 {
-                    s.push(char::REPLACEMENT_CHARACTER);
+                if bytes.len() % 2 == 1 {
+                    text.push(char::REPLACEMENT_CHARACTER);
                 }
-                s
+                text
             }
         }
     }
 }
 
-fn detect(f: &mut fs::File) -> io::Result<Enc> {
+fn detect(file: &mut fs::File) -> io::Result<Enc> {
     let mut head = [0u8; 3];
-    let mut n = 0;
-    while n < head.len() {
-        match f.read(&mut head[n..]) {
+    let mut read_length = 0;
+    while read_length < head.len() {
+        match file.read(&mut head[read_length..]) {
             Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+            Ok(got) => read_length += got,
+            Err(io_err) if io_err.kind() == io::ErrorKind::Interrupted => {}
+            Err(io_err) => return Err(io_err),
         }
     }
-    f.seek(SeekFrom::Start(0))?;
-    Ok(match head[..n] {
+    file.seek(SeekFrom::Start(0))?;
+    Ok(match head[..read_length] {
         [0xEF, 0xBB, 0xBF] => Enc::Utf8Bom,
         [0xFF, 0xFE, ..] => Enc::Utf16Le,
         [0xFE, 0xFF, ..] => Enc::Utf16Be,
@@ -152,12 +153,12 @@ impl<'a> LineReader<'a> {
                     self.eof = true;
                     return Ok(());
                 }
-                Ok(n) => {
-                    self.len += n;
+                Ok(bytes_read) => {
+                    self.len += bytes_read;
                     return Ok(());
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+                Err(io_err) if io_err.kind() == io::ErrorKind::Interrupted => {}
+                Err(io_err) => return Err(io_err),
             }
         }
     }
@@ -204,8 +205,8 @@ impl<'a> LineReader<'a> {
                 last_cr = enc.is_char(&chunk[take - unit..take], b'\r');
                 seen = true;
             }
-            if let Some(i) = nl {
-                self.pos += i + unit;
+            if let Some(index) = nl {
+                self.pos += index + unit;
                 return Ok(Some(finish(out, total, last_cr, unit, keep)));
             }
             self.pos += usable;
@@ -234,12 +235,14 @@ pub(super) struct Opened {
 pub(super) fn open(kind: &'static str, args: &Args) -> Result<Opened, HandlerError> {
     let path = local_path(kind, &str_arg(args, "path").unwrap_or_default())?;
     guard_read_path(kind, &path)?;
-    let info = stat(&path).map_err(|e| read_err(kind, "GetFileAttributesEx", &path, &e))?;
+    let info =
+        stat(&path).map_err(|io_err| read_err(kind, "GetFileAttributesEx", &path, &io_err))?;
     if info.dir {
         return Err(err(format!("{kind}: {path} is a folder, not a file")));
     }
-    let mut file = fs::File::open(&path).map_err(|e| read_err(kind, "open", &path, &e))?;
-    let enc = detect(&mut file).map_err(|e| read_err(kind, "read", &path, &e))?;
+    let mut file =
+        fs::File::open(&path).map_err(|io_err| read_err(kind, "open", &path, &io_err))?;
+    let enc = detect(&mut file).map_err(|io_err| read_err(kind, "read", &path, &io_err))?;
     Ok(Opened {
         kind,
         path,
@@ -252,7 +255,7 @@ pub(super) fn open(kind: &'static str, args: &Args) -> Result<Opened, HandlerErr
 
 impl Opened {
     pub(super) fn io(&self, op: &'static str) -> impl Fn(io::Error) -> HandlerError + '_ {
-        move |e| read_err(self.kind, op, &self.path, &e)
+        move |io_err| read_err(self.kind, op, &self.path, &io_err)
     }
 
     pub(super) fn seek(&mut self, to: u64) -> Result<(), HandlerError> {
@@ -261,16 +264,16 @@ impl Opened {
         self.file
             .seek(SeekFrom::Start(to))
             .map(|_| ())
-            .map_err(|e| read_err(kind, "seek", path, &e))
+            .map_err(|io_err| read_err(kind, "seek", path, &io_err))
     }
 
     pub(super) fn base(&self, mode: &str) -> Map<String, Value> {
-        let mut m = Map::new();
-        m.insert("path".into(), json!(self.path));
-        m.insert("size".into(), json!(self.size));
-        m.insert("mtime".into(), json!(self.mtime));
-        m.insert("encoding".into(), json!(self.enc.name()));
-        m.insert("mode".into(), json!(mode));
-        m
+        let mut map = Map::new();
+        map.insert("path".into(), json!(self.path));
+        map.insert("size".into(), json!(self.size));
+        map.insert("mtime".into(), json!(self.mtime));
+        map.insert("encoding".into(), json!(self.enc.name()));
+        map.insert("mode".into(), json!(mode));
+        map
     }
 }

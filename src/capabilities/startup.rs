@@ -26,9 +26,9 @@ $entries = Get-CimInstance Win32_StartupCommand -ErrorAction SilentlyContinue |
 } | ConvertTo-Json -Compress -Depth 4
 ";
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     for spec in load_specs(include_str!("specs/startup.json")) {
-        r.register_spec(spec, handler(startup_list));
+        router.register_spec(spec, handler(startup_list));
     }
 }
 
@@ -59,15 +59,15 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     #[test]
     fn registers_startup_list() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["startup.list"]);
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["startup.list"]);
     }
 
     #[test]

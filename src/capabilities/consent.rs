@@ -79,7 +79,7 @@ pub async fn require_risk_consent_showing(
         )
         .await;
     ctx.consent_record.record(decision);
-    result.map_err(|e| HandlerError::plain(e.to_string()))
+    result.map_err(|err| HandlerError::plain(err.to_string()))
 }
 
 #[cfg(test)]
@@ -127,11 +127,11 @@ mod tests {
 
     fn allow_all() -> (Prompt, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&calls);
+        let counter = Arc::clone(&calls);
         let prompt: Prompt = Arc::new(move |_, _| {
-            let c = Arc::clone(&c);
+            let counter = Arc::clone(&counter);
             Box::pin(async move {
-                c.fetch_add(1, Ordering::SeqCst);
+                counter.fetch_add(1, Ordering::SeqCst);
                 Ok(crate::consent::Answer::ForGrant)
             })
         });

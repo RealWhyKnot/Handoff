@@ -153,8 +153,12 @@ pub(crate) fn info_of(md: &fs::Metadata, path: &Path) -> Info {
     if mode.is_empty() {
         mode.push('-');
     }
-    for (i, c) in "rwxrwxrwx".chars().enumerate() {
-        mode.push(if perm & (1 << (8 - i)) != 0 { c } else { '-' });
+    for (index, character) in "rwxrwxrwx".chars().enumerate() {
+        mode.push(if perm & (1 << (8 - index)) != 0 {
+            character
+        } else {
+            '-'
+        });
     }
     Info {
         size: md.len(),

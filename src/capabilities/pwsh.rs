@@ -108,22 +108,22 @@ pub async fn run_pwsh_echo(
     progress: Option<Progress>,
     echo: Echo,
 ) -> Result<PwshResult, Box<(PwshResult, Failure)>> {
-    let spawn_failed = |e: std::io::Error| {
+    let spawn_failed = |err: std::io::Error| {
         failure_for(
             PwshResult {
                 exit_code: -1,
                 ..PwshResult::default()
             },
-            &e.to_string(),
+            &err.to_string(),
         )
     };
-    let _slot = process_slot(cancel).await.map_err(|f| {
+    let _slot = process_slot(cancel).await.map_err(|failure| {
         Box::new((
             PwshResult {
                 exit_code: -1,
                 ..PwshResult::default()
             },
-            f,
+            failure,
         ))
     })?;
     let native_exit = NativeExitFile::new();
@@ -168,7 +168,7 @@ pub async fn run_pwsh_echo(
         )
     };
     let (stdin_write, out, err, status) = tokio::select! {
-        r = run => r,
+        result = run => result,
         () = cancel.cancelled() => {
             return Err(failure_for(
                 PwshResult { exit_code: -1, ..PwshResult::default() },
@@ -191,11 +191,11 @@ pub async fn run_pwsh_echo(
         stdout_truncated,
         stderr_truncated,
     };
-    if let Err(e) = stdin_write
+    if let Err(err) = stdin_write
         && result.stderr.is_empty()
     {
-        let msg = format!("could not send the script to powershell: {e}");
-        return Err(failure_for(result, &msg));
+        let message = format!("could not send the script to powershell: {err}");
+        return Err(failure_for(result, &message));
     }
     if status.success() {
         return Ok(result);
@@ -220,8 +220,8 @@ async fn collect_lines<R: AsyncRead + Unpin>(
             }
             return Ok((all, truncated));
         }
-        let (used, eol) = match buf.iter().position(|b| *b == b'\n') {
-            Some(i) => (i + 1, true),
+        let (used, eol) = match buf.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (index + 1, true),
             None => (buf.len(), false),
         };
         let chunk = &buf[..used];
@@ -258,12 +258,16 @@ fn capped(message: &str) -> String {
 
 fn failure_for(result: PwshResult, fallback: &str) -> Box<(PwshResult, Failure)> {
     let stderr_text = String::from_utf8_lossy(&result.stderr).into_owned();
-    let msg = stderr_text.trim();
-    let msg = capped(if msg.is_empty() { fallback } else { msg });
-    let message = if msg.is_empty() {
+    let message = stderr_text.trim();
+    let message = capped(if message.is_empty() {
+        fallback
+    } else {
+        message
+    });
+    let message = if message.is_empty() {
         format!("powershell exited {}", result.exit_code)
     } else {
-        format!("powershell exited {}: {msg}", result.exit_code)
+        format!("powershell exited {}: {message}", result.exit_code)
     };
     let failure = Failure {
         message,
@@ -334,13 +338,13 @@ pub fn parse_pwsh_json(out: &[u8]) -> Result<Value, Failure> {
         return Ok(Value::Array(Vec::new()));
     }
     match serde_json::from_str::<Value>(trimmed) {
-        Ok(v) => Ok(normalize_numbers(v)),
+        Ok(value) => Ok(normalize_numbers(value)),
         Err(err) => {
-            if let Some(i) = trimmed.find(['[', '{'])
-                && i > 0
-                && let Ok(v) = serde_json::from_str::<Value>(&trimmed[i..])
+            if let Some(index) = trimmed.find(['[', '{'])
+                && index > 0
+                && let Ok(value) = serde_json::from_str::<Value>(&trimmed[index..])
             {
-                return Ok(normalize_numbers(v));
+                return Ok(normalize_numbers(value));
             }
             Err(Failure::new(format!(
                 "decode powershell json: {} (got {} bytes)",
@@ -351,23 +355,23 @@ pub fn parse_pwsh_json(out: &[u8]) -> Result<Value, Failure> {
     }
 }
 
-pub fn normalize_numbers(v: Value) -> Value {
-    match v {
-        Value::Number(n) => {
-            if let Some(f) = n.as_f64()
-                && n.is_f64()
-                && f.fract() == 0.0
-                && f.abs() < 9.0e15
-                && let Some(whole) = f.to_i64()
+pub fn normalize_numbers(value: Value) -> Value {
+    match value {
+        Value::Number(number) => {
+            if let Some(float_value) = number.as_f64()
+                && number.is_f64()
+                && float_value.fract() == 0.0
+                && float_value.abs() < 9.0e15
+                && let Some(whole) = float_value.to_i64()
             {
                 return Value::from(whole);
             }
-            Value::Number(n)
+            Value::Number(number)
         }
         Value::Array(items) => Value::Array(items.into_iter().map(normalize_numbers).collect()),
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .map(|(k, v)| (k, normalize_numbers(v)))
+                .map(|(key, item)| (key, normalize_numbers(item)))
                 .collect(),
         ),
         other => other,
@@ -375,18 +379,21 @@ pub fn normalize_numbers(v: Value) -> Value {
 }
 
 #[must_use]
-pub fn is_ps_single_quote(c: char) -> bool {
-    matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+pub fn is_ps_single_quote(character: char) -> bool {
+    matches!(
+        character,
+        '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}'
+    )
 }
 
 #[must_use]
-pub fn ps_single_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+pub fn ps_single_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
     out.push('\'');
-    for c in s.chars() {
-        out.push(c);
-        if is_ps_single_quote(c) {
-            out.push(c);
+    for character in raw.chars() {
+        out.push(character);
+        if is_ps_single_quote(character) {
+            out.push(character);
         }
     }
     out.push('\'');
@@ -421,9 +428,9 @@ mod tests {
         assert_eq!(ps_single_quote("\u{201C}x\u{201D}"), "'\u{201C}x\u{201D}'");
     }
 
-    fn char_codes(s: &str) -> String {
-        s.chars()
-            .map(|c| u32::from(c).to_string())
+    fn char_codes(raw: &str) -> String {
+        raw.chars()
+            .map(|character| u32::from(character).to_string())
             .collect::<Vec<_>>()
             .join(",")
     }
@@ -434,8 +441,8 @@ mod tests {
             return;
         }
         let cancel = CancellationToken::new();
-        for q in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
-            let hostile = format!("x{q}; Write-Output pwned; {q}y");
+        for quote in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let hostile = format!("x{quote}; Write-Output pwned; {quote}y");
             let script = format!(
                 "$v = {}\n($v.ToCharArray() | ForEach-Object {{ [int]$_ }}) -join ','",
                 ps_single_quote(&hostile)
@@ -446,9 +453,9 @@ mod tests {
                 out.trim(),
                 char_codes(&hostile),
                 "quote U+{:04X}",
-                u32::from(q)
+                u32::from(quote)
             );
-            assert!(!out.contains("pwned"), "quote U+{:04X}", u32::from(q));
+            assert!(!out.contains("pwned"), "quote U+{:04X}", u32::from(quote));
         }
     }
 
@@ -459,13 +466,14 @@ mod tests {
         }
         let filler = "a".repeat(40 * 1024);
         let script = format!(
-            "function Measure-It {{\n  param($s)\n  $s.Length\n}}\n$text = @'\n{filler}\n'@\n$x = 'caf\u{e9}'\nMeasure-It $text\n[int]$x[3]\n"
+            "function Measure-It {{\n  param($s)\n  $s.Length\n}}\n\
+             $text = @'\n{filler}\n'@\n$x = 'caf\u{e9}'\nMeasure-It $text\n[int]$x[3]\n"
         );
         assert!(script.len() > 40 * 1024);
         let out = run_pwsh(&CancellationToken::new(), &script).await.unwrap();
         let lines: Vec<String> = String::from_utf8_lossy(&out)
             .lines()
-            .map(|l| l.trim().to_string())
+            .map(|line| line.trim().to_string())
             .collect();
         assert_eq!(lines, vec![(40 * 1024).to_string(), "233".to_string()]);
     }
@@ -759,10 +767,10 @@ mod tests {
         assert!(!waiting.is_finished());
 
         let gave_up = CancellationToken::new();
-        let g = gave_up.clone();
+        let cancel_handle = gave_up.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            g.cancel();
+            cancel_handle.cancel();
         });
         let err = run_pwsh(&gave_up, "Write-Output never").await.unwrap_err();
         assert_eq!(
@@ -791,7 +799,7 @@ mod tests {
     fn recorder() -> (Progress, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&seen);
-        let progress: Progress = std::sync::Arc::new(move |t| sink.lock().unwrap().push(t));
+        let progress: Progress = std::sync::Arc::new(move |text| sink.lock().unwrap().push(text));
         (progress, seen)
     }
 
@@ -800,7 +808,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .map(|l| l.trim().to_string())
+            .map(|line| line.trim().to_string())
             .collect();
         lines.sort();
         lines
@@ -858,15 +866,15 @@ mod tests {
         let mut out = br#"{"name":"caf"#.to_vec();
         out.push(0x82);
         out.extend_from_slice(br#""}"#);
-        let v = parse_pwsh_json(&out).unwrap();
-        assert!(v["name"].as_str().unwrap().starts_with("caf"));
+        let value = parse_pwsh_json(&out).unwrap();
+        assert!(value["name"].as_str().unwrap().starts_with("caf"));
     }
 
     #[test]
     fn whole_floats_are_written_as_integers() {
-        let v = parse_pwsh_json(br#"{"SizeGB":238.0,"Ratio":0.5,"n":3}"#).unwrap();
+        let value = parse_pwsh_json(br#"{"SizeGB":238.0,"Ratio":0.5,"n":3}"#).unwrap();
         assert_eq!(
-            serde_json::to_string(&v).unwrap(),
+            serde_json::to_string(&value).unwrap(),
             r#"{"Ratio":0.5,"SizeGB":238,"n":3}"#
         );
     }

@@ -18,51 +18,51 @@ pub(super) fn show(text: &str, at: usize, cut: bool) -> (String, bool) {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    let mut s = String::with_capacity(end - start + 6);
+    let mut out = String::with_capacity(end - start + 6);
     if start > 0 {
-        s.push_str("...");
+        out.push_str("...");
     }
-    s.push_str(&text[start..end]);
+    out.push_str(&text[start..end]);
     if end < text.len() || cut {
-        s.push_str("...");
+        out.push_str("...");
     }
-    (s, true)
+    (out, true)
 }
 
-pub(super) fn json_len(s: &str) -> usize {
-    let extra: usize = s
+pub(super) fn json_len(text: &str) -> usize {
+    let extra: usize = text
         .bytes()
-        .map(|b| match b {
+        .map(|byte| match byte {
             b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 1,
             0..=0x1f => 5,
             _ => 0,
         })
         .sum();
-    s.len() + extra + 3
+    text.len() + extra + 3
 }
 
-pub(super) fn plural(n: u64, word: &str) -> String {
-    if n == 1 {
+pub(super) fn plural(count: u64, word: &str) -> String {
+    if count == 1 {
         format!("1 {word}")
     } else {
-        format!("{n} {word}s")
+        format!("{count} {word}s")
     }
 }
 
-pub(super) fn cut_note(n: u64) -> String {
+pub(super) fn cut_note(count: u64) -> String {
     let kib = LINE_SHOW / 1024;
-    if n == 1 {
+    if count == 1 {
         format!("1 long line was cut to {kib} KiB")
     } else {
-        format!("{n} long lines were cut to {kib} KiB")
+        format!("{count} long lines were cut to {kib} KiB")
     }
 }
 
 pub(super) fn line_count_arg(args: &Args) -> u64 {
-    let n = int_arg(args, "lines").unwrap_or(80);
-    if n <= 0 {
+    let count = int_arg(args, "lines").unwrap_or(80);
+    if count <= 0 {
         80
     } else {
-        crate::util::positive_u64(n).min(MAX_LINES)
+        crate::util::positive_u64(count).min(MAX_LINES)
     }
 }

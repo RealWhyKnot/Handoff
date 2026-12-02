@@ -22,23 +22,37 @@ Get-NetAdapter | ForEach-Object {
 } | ConvertTo-Json -Compress -Depth 4
 ";
 
-const ROUTES: &str = r"Get-NetRoute | Select-Object DestinationPrefix,NextHop,InterfaceAlias,RouteMetric,InterfaceMetric | ConvertTo-Json -Compress";
+const ROUTES: &str = concat!(
+    r"Get-NetRoute | ",
+    r"Select-Object DestinationPrefix,NextHop,InterfaceAlias,RouteMetric,InterfaceMetric | ",
+    r"ConvertTo-Json -Compress",
+);
 
-const ARP: &str = r"Get-NetNeighbor | Where-Object {$_.State -ne 'Permanent'} | Select-Object IPAddress,LinkLayerAddress,@{n='State';e={[string]$_.State}},InterfaceAlias | ConvertTo-Json -Compress";
+const ARP: &str = concat!(
+    r"Get-NetNeighbor | Where-Object {$_.State -ne 'Permanent'} | ",
+    r"Select-Object IPAddress,LinkLayerAddress,@{n='State';e={[string]$_.State}},",
+    r"InterfaceAlias | ConvertTo-Json -Compress",
+);
 
-const DNS_CACHE: &str = r"
-$types = @{ 1 = 'A'; 2 = 'NS'; 5 = 'CNAME'; 6 = 'SOA'; 12 = 'PTR'; 15 = 'MX'; 16 = 'TXT'; 28 = 'AAAA'; 33 = 'SRV'; 64 = 'SVCB'; 65 = 'HTTPS' }
+const DNS_CACHE: &str = concat!(
+    r"
+$types = @{ 1 = 'A'; 2 = 'NS'; 5 = 'CNAME'; 6 = 'SOA'; 12 = 'PTR'; 15 = 'MX'; ",
+    r"16 = 'TXT'; 28 = 'AAAA'; 33 = 'SRV'; 64 = 'SVCB'; 65 = 'HTTPS' }
 $statuses = @{ 0 = 'Success'; 9003 = 'NameError'; 9501 = 'NoRecords'; 9701 = 'RecordDoesNotExist' }
 $sections = @{ 1 = 'Answer'; 2 = 'Authority'; 3 = 'Additional' }
-function Name-Of($map, $v) { $k = [int]$v; if ($map.ContainsKey($k)) { $map[$k] } else { [string]$v } }
+",
+    r"function Name-Of($map, $v) { $k = [int]$v; ",
+    r"if ($map.ContainsKey($k)) { $map[$k] } else { [string]$v } }
 Get-DnsClientCache | Select-Object Entry,Name,
     @{n='Type';e={Name-Of $types $_.Type}},
     @{n='Status';e={Name-Of $statuses $_.Status}},
     @{n='Section';e={Name-Of $sections $_.Section}},
     TimeToLive,DataLength,Data | ConvertTo-Json -Compress
-";
+",
+);
 
-const LISTENERS: &str = r"
+const LISTENERS: &str = concat!(
+    r"
 $tcp = @()
 try {
     $tcp = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
@@ -47,7 +61,9 @@ try {
             $procName = $null
             if ($ownerPid -gt 0) {
                 try {
-                    $procName = (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue).ProcessName
+                    ",
+    r"$procName = (Get-Process -Id $ownerPid ",
+    r"-ErrorAction SilentlyContinue).ProcessName
                 } catch {}
             }
 
@@ -72,7 +88,9 @@ try {
             $procName = $null
             if ($ownerPid -gt 0) {
                 try {
-                    $procName = (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue).ProcessName
+                    ",
+    r"$procName = (Get-Process -Id $ownerPid ",
+    r"-ErrorAction SilentlyContinue).ProcessName
                 } catch {}
             }
 
@@ -93,9 +111,11 @@ try {
     tcp = @($tcp)
     udp = @($udp)
 } | ConvertTo-Json -Compress -Depth 4
-";
+",
+);
 
-const CONNECTIONS_TEMPLATE: &str = r#"
+const CONNECTIONS_TEMPLATE: &str = concat!(
+    r#"
 $max_results = @@MAX@@
 Get-NetTCPConnection@@STATE@@@@PID@@ -ErrorAction SilentlyContinue |
     Select-Object LocalAddress,LocalPort,RemoteAddress,RemotePort,State,OwningProcess,CreationTime |
@@ -116,13 +136,16 @@ Get-NetTCPConnection@@STATE@@@@PID@@ -ErrorAction SilentlyContinue |
             state = [string]$_.State
             pid = $ownerPid
             process_name = $procName
-            created_utc = if ($_.CreationTime.Year -gt 1601) { $_.CreationTime.ToUniversalTime().ToString("o") } else { $null }
+            "#,
+    r#"created_utc = if ($_.CreationTime.Year -gt 1601) { "#,
+    r#"$_.CreationTime.ToUniversalTime().ToString("o") } else { $null }
         }
     } |
     Sort-Object state, local_address, local_port |
     Select-Object -First $max_results |
     ConvertTo-Json -Compress
- "#;
+ "#,
+);
 
 const FIREWALL: &str = r"
 $profiles = Get-NetFirewallProfile -ErrorAction SilentlyContinue |
@@ -189,7 +212,8 @@ if ($profRaw) {
 } | ConvertTo-Json -Compress -Depth 4
 ";
 
-const TLS_TEMPLATE: &str = r#"
+const TLS_TEMPLATE: &str = concat!(
+    r#"
 $host_target = @@HOST@@
 $port_target = @@PORT@@
 $timeoutMs = @@TIMEOUT@@
@@ -209,7 +233,9 @@ try {
     }
     $out.connected = $true
     $stream = $tcp.GetStream()
-    $ssl = New-Object System.Net.Security.SslStream($stream, $false, ({ $true } -as [System.Net.Security.RemoteCertificateValidationCallback]))
+    "#,
+    r#"$ssl = New-Object System.Net.Security.SslStream($stream, $false, "#,
+    r#"({ $true } -as [System.Net.Security.RemoteCertificateValidationCallback]))
     try {
         $ssl.AuthenticateAsClient($host_target)
         $out.handshake_ok = $true
@@ -225,7 +251,9 @@ try {
             $out.not_after     = $cert2.NotAfter.ToUniversalTime().ToString("o")
             $out.thumbprint    = $cert2.Thumbprint
             $out.serial        = $cert2.SerialNumber
-            $sanExt = $cert2.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' } | Select-Object -First 1
+            "#,
+    r#"$sanExt = $cert2.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' } | "#,
+    r#"Select-Object -First 1
             if ($sanExt) {
                 $out.san = ($sanExt.Format($false) -split ',\s*') | Where-Object { $_ }
             }
@@ -240,11 +268,12 @@ try {
     $out.elapsed_ms = [int]((Get-Date) - $start).TotalMilliseconds
 }
 $out | ConvertTo-Json -Compress -Depth 5
-"#;
+"#,
+);
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/net.json"),
         vec![
             ("net.adapters", json_script_handler(ADAPTERS)),
@@ -263,7 +292,7 @@ pub fn register(r: &mut Router) {
 #[must_use]
 pub fn arg_string(args: &Args, name: &str) -> Option<String> {
     match args.get(name) {
-        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::String(text)) => Some(text.clone()),
         _ => None,
     }
 }
@@ -277,8 +306,8 @@ pub fn arg_bool(args: &Args, name: &str) -> Option<bool> {
 }
 
 #[must_use]
-pub fn normalize_connection_state(s: &str) -> String {
-    s.trim().to_lowercase()
+pub fn normalize_connection_state(raw: &str) -> String {
+    raw.trim().to_lowercase()
 }
 
 #[must_use]
@@ -363,7 +392,11 @@ pub fn tls_script(args: &Args) -> Result<String, HandlerError> {
     if host.is_empty() {
         return Err(HandlerError::plain("net.tls: 'host' is required"));
     }
-    if host.len() > 253 || host.chars().any(|c| " \t\r\n'\";<>{}\\".contains(c)) {
+    if host.len() > 253
+        || host
+            .chars()
+            .any(|character| " \t\r\n'\";<>{}\\".contains(character))
+    {
         return Err(HandlerError::plain(
             "net.tls: host contains invalid characters",
         ));
@@ -393,23 +426,23 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
-    fn err_of<T>(r: Result<T, HandlerError>) -> String {
-        match r {
+    fn err_of<Output>(result: Result<Output, HandlerError>) -> String {
+        match result {
             Ok(_) => panic!("expected an error"),
-            Err(e) => e.message,
+            Err(err) => err.message,
         }
     }
 
     #[test]
     fn registers_the_net_inventory_kinds() {
-        let mut r = Router::new();
-        register(&mut r);
+        let mut router = Router::new();
+        register(&mut router);
         assert_eq!(
-            r.kinds(),
+            router.kinds(),
             vec![
                 "net.adapters",
                 "net.arp",
@@ -422,16 +455,16 @@ mod tests {
                 "net.wlan"
             ]
         );
-        for spec in r.specs() {
+        for spec in router.specs() {
             assert!(!spec.label.is_empty(), "{} has no label", spec.kind);
         }
     }
 
     #[tokio::test]
     async fn net_connections_rejects_invalid_state() {
-        let mut r = Router::new();
-        register(&mut r);
-        let out = r
+        let mut router = Router::new();
+        register(&mut router);
+        let out = router
             .dispatch(
                 Ctx::default(),
                 "net.connections",
@@ -485,11 +518,14 @@ mod tests {
         }
         let spec: Vec<crate::dispatch::Spec> =
             serde_json::from_str(include_str!("specs/net.json")).unwrap();
-        let conn = spec.iter().find(|s| s.kind == "net.connections").unwrap();
-        let states = &conn
+        let connection = spec
+            .iter()
+            .find(|item| item.kind == "net.connections")
+            .unwrap();
+        let states = &connection
             .params
             .iter()
-            .find(|p| p.name == "state")
+            .find(|parameter| parameter.name == "state")
             .unwrap()
             .enum_values;
         for state in states {

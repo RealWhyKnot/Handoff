@@ -160,13 +160,13 @@ pub(crate) fn normalized_for_match(path: &str) -> String {
         .unwrap_or(&lower)
         .to_string();
     let rest = match lower.as_bytes() {
-        [d, b':', ..] if d.is_ascii_alphabetic() => &lower[2..],
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &lower[2..],
         _ => lower.as_str(),
     };
     let mut out = String::with_capacity(rest.len() + 1);
-    for seg in rest.split('\\').filter(|s| !s.is_empty()) {
+    for segment in rest.split('\\').filter(|segment| !segment.is_empty()) {
         out.push('/');
-        out.push_str(seg.trim_end_matches([' ', '.']));
+        out.push_str(segment.trim_end_matches([' ', '.']));
     }
     out.push('/');
     out
@@ -189,7 +189,9 @@ fn env_base(env: Env, key: &str) -> Option<String> {
 }
 
 fn segments_of(norm: &str) -> Vec<&str> {
-    norm.split('/').filter(|s| !s.is_empty()).collect()
+    norm.split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect()
 }
 
 fn system_root_trees() -> Vec<String> {
@@ -198,18 +200,22 @@ fn system_root_trees() -> Vec<String> {
     };
     ["system32/config/", "repair/", "system32/microsoft/protect/"]
         .iter()
-        .map(|t| format!("{base}{t}"))
+        .map(|tree| format!("{base}{tree}"))
         .collect()
 }
 
 fn is_secret_name(name: &str) -> bool {
     let base = SQLITE_SIDE_FILES
         .iter()
-        .find_map(|s| name.strip_suffix(s))
+        .find_map(|suffix| name.strip_suffix(suffix))
         .unwrap_or(name);
     SECRET_FILES.contains(&base)
-        || SECRET_PREFIXES.iter().any(|p| name.starts_with(p))
-        || SECRET_EXTENSIONS.iter().any(|e| name.ends_with(e))
+        || SECRET_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || SECRET_EXTENSIONS
+            .iter()
+            .any(|extension| name.ends_with(extension))
         || is_env_file(name)
 }
 
@@ -225,10 +231,10 @@ fn is_env_file(name: &str) -> bool {
 }
 
 fn is_docker_secret(segments: &[&str]) -> bool {
-    let Some(i) = segments.iter().position(|s| *s == ".docker") else {
+    let Some(index) = segments.iter().position(|segment| *segment == ".docker") else {
         return false;
     };
-    match &segments[i + 1..] {
+    match &segments[index + 1..] {
         [name] => !DOCKER_PLAIN_FILES.contains(name),
         _ => true,
     }
@@ -237,16 +243,16 @@ fn is_docker_secret(segments: &[&str]) -> bool {
 pub(crate) fn is_secret_path(path: &str) -> bool {
     let norm = normalized_for_match(path);
     let segments = segments_of(&norm);
-    if segments.iter().any(|s| SECRET_DIRS.contains(s)) || is_docker_secret(&segments) {
+    if segments.iter().any(|segment| SECRET_DIRS.contains(segment)) || is_docker_secret(&segments) {
         return true;
     }
     if segments.last().is_some_and(|name| is_secret_name(name)) {
         return true;
     }
-    SECRET_TREES.iter().any(|t| norm.contains(t))
+    SECRET_TREES.iter().any(|tree| norm.contains(tree))
         || system_root_trees()
             .iter()
-            .any(|t| norm.starts_with(t.as_str()))
+            .any(|tree| norm.starts_with(tree.as_str()))
 }
 
 pub(crate) fn guard_read_path(kind: &str, path: &str) -> Result<(), HandlerError> {
@@ -272,20 +278,21 @@ pub(crate) fn guard_read_path(kind: &str, path: &str) -> Result<(), HandlerError
     Ok(())
 }
 
-pub(crate) fn guard_write_path(kind: &str, p: &str) -> Result<(), HandlerError> {
-    guard_mutable_path(kind, p, false)
+pub(crate) fn guard_write_path(kind: &str, path: &str) -> Result<(), HandlerError> {
+    guard_mutable_path(kind, path, false)
 }
 
-pub(crate) fn guard_delete_path(p: &str) -> Result<(), HandlerError> {
+pub(crate) fn guard_delete_path(path: &str) -> Result<(), HandlerError> {
     let kind = "fs.delete";
-    local_path(kind, p)?;
-    let real = resolved_path(kind, p)?;
-    if is_protected_root(p) || real.as_deref().is_some_and(is_protected_root) {
+    local_path(kind, path)?;
+    let real = resolved_path(kind, path)?;
+    if is_protected_root(path) || real.as_deref().is_some_and(is_protected_root) {
         return Err(err(format!(
-            "fs.delete: won't delete {p} because it's a whole drive or a main Windows or user folder"
+            "fs.delete: won't delete {path} because it's a whole drive or \
+             a main Windows or user folder"
         )));
     }
-    guard_mutable_path(kind, p, true)
+    guard_mutable_path(kind, path, true)
 }
 
 const SYSTEM_TREES: &[&str] = &[
@@ -325,7 +332,11 @@ fn rules(env: Env) -> Rules {
         .collect();
     for key in ["SystemRoot", "windir"] {
         if let Some(base) = env_base(env, key) {
-            system.extend(SYSTEM_ROOT_SUBTREES.iter().map(|t| format!("{base}{t}")));
+            system.extend(
+                SYSTEM_ROOT_SUBTREES
+                    .iter()
+                    .map(|tree| format!("{base}{tree}")),
+            );
         }
     }
     for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
@@ -340,12 +351,12 @@ fn rules(env: Env) -> Rules {
     Rules { system, ssh }
 }
 
-fn guard_mutable_path(kind: &str, p: &str, deleting: bool) -> Result<(), HandlerError> {
-    local_path(kind, p)?;
+fn guard_mutable_path(kind: &str, path: &str, deleting: bool) -> Result<(), HandlerError> {
+    local_path(kind, path)?;
     let rules = rules(&os_env);
-    check_mutable(&rules, kind, p, p, deleting)?;
-    if let Some(real) = resolved_path(kind, p)? {
-        check_mutable(&rules, kind, p, &real, deleting)?;
+    check_mutable(&rules, kind, path, path, deleting)?;
+    if let Some(real) = resolved_path(kind, path)? {
+        check_mutable(&rules, kind, path, &real, deleting)?;
     }
     Ok(())
 }
@@ -354,24 +365,29 @@ fn check_mutable(
     rules: &Rules,
     kind: &str,
     shown: &str,
-    p: &str,
+    path: &str,
     deleting: bool,
 ) -> Result<(), HandlerError> {
-    let norm = normalized_for_match(p);
-    if rules.system.iter().any(|t| norm.starts_with(t.as_str())) {
+    let norm = normalized_for_match(path);
+    if rules
+        .system
+        .iter()
+        .any(|tree| norm.starts_with(tree.as_str()))
+    {
         return Err(err(format!(
             "{kind}: won't change {shown} because Windows and installed programs need it"
         )));
     }
     let segments = segments_of(&norm);
-    if segments.contains(&".ssh") || rules.ssh.iter().any(|t| norm.starts_with(t.as_str())) {
+    if segments.contains(&".ssh") || rules.ssh.iter().any(|tree| norm.starts_with(tree.as_str())) {
         return Err(err(format!(
             "{kind}: won't change {shown} because SSH keys and settings live there"
         )));
     }
     if norm.contains(STARTUP_TREE) && (!deleting || norm.ends_with(STARTUP_TREE)) {
         return Err(err(format!(
-            "{kind}: won't change {shown} because Windows runs what's in the Startup folder at sign-in"
+            "{kind}: won't change {shown} because Windows runs what's in \
+             the Startup folder at sign-in"
         )));
     }
     if is_powershell_profile(&segments) {
@@ -389,7 +405,7 @@ fn check_mutable(
             "{kind}: won't change {shown} because files there can run on their own later"
         )));
     }
-    if is_secret_path(p) {
+    if is_secret_path(path) {
         return Err(err(format!(
             "{kind}: won't change {shown} because it can hold passwords or keys"
         )));
@@ -406,33 +422,33 @@ fn is_powershell_profile(segments: &[&str]) -> bool {
 }
 
 fn runs_on_its_own(norm: &str, segments: &[&str]) -> bool {
-    AUTORUN_TREES.iter().any(|t| norm.contains(t))
-        || segments
-            .windows(2)
-            .any(|w| matches!(w[0], "windowspowershell" | "powershell") && w[1] == "modules")
+    AUTORUN_TREES.iter().any(|tree| norm.contains(tree))
+        || segments.windows(2).any(|pair| {
+            matches!(pair[0], "windowspowershell" | "powershell") && pair[1] == "modules"
+        })
         || segments
             .last()
             .is_some_and(|name| SHELL_STARTUP_FILES.contains(name))
 }
 
-fn resolved_path(kind: &str, p: &str) -> Result<Option<String>, HandlerError> {
-    let mut cur = Path::new(p);
+fn resolved_path(kind: &str, path: &str) -> Result<Option<String>, HandlerError> {
+    let mut current_path = Path::new(path);
     let mut tail = Vec::new();
     let real = loop {
-        match fs::canonicalize(cur) {
+        match fs::canonicalize(current_path) {
             Ok(real) => break real,
-            Err(_) if fs::symlink_metadata(cur).is_ok() => {
+            Err(_) if fs::symlink_metadata(current_path).is_ok() => {
                 return Err(err(format!(
-                    "{kind}: can't tell where {p} leads, so it won't be changed"
+                    "{kind}: can't tell where {path} leads, so it won't be changed"
                 )));
             }
             Err(_) => {}
         }
-        let (Some(name), Some(parent)) = (cur.file_name(), cur.parent()) else {
+        let (Some(name), Some(parent)) = (current_path.file_name(), current_path.parent()) else {
             return Ok(None);
         };
         tail.push(name);
-        cur = parent;
+        current_path = parent;
     };
     let mut real = real;
     for name in tail.iter().rev() {
@@ -441,7 +457,7 @@ fn resolved_path(kind: &str, p: &str) -> Result<Option<String>, HandlerError> {
     let real = real.to_string_lossy().into_owned();
     if real.starts_with("\\\\?\\UNC\\") {
         return Err(err(format!(
-            "{kind}: {p} points to a network location, which is not allowed"
+            "{kind}: {path} points to a network location, which is not allowed"
         )));
     }
     Ok(Some(real))
@@ -491,8 +507,8 @@ fn protected_roots(env: Env) -> Vec<String> {
     roots
 }
 
-fn is_protected_root(p: &str) -> bool {
-    let norm = normalized_for_match(p);
+fn is_protected_root(path: &str) -> bool {
+    let norm = normalized_for_match(path);
     norm == "/" || protected_roots(&os_env).contains(&norm)
 }
 
@@ -503,39 +519,72 @@ mod tests {
     fn fake_env(vars: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
         move |key| {
             vars.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, v)| v.to_string())
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                .map(|(_, value)| value.to_string())
         }
     }
 
     fn refusal(rules: &Rules, kind: &str, path: &str, deleting: bool) -> String {
         check_mutable(rules, kind, path, path, deleting)
             .err()
-            .map_or_default(|e| e.message)
+            .map_or_default(|err| err.message)
     }
 
     #[test]
     fn other_browsers_and_their_side_files_are_secret() {
-        for p in [
-            "C:\\Users\\bob\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Login Data",
-            "C:\\Users\\bob\\AppData\\Roaming\\Opera Software\\Opera Stable\\Default\\Network\\Cookies",
+        for path in [
+            concat!(
+                "C:\\Users\\bob\\AppData\\Local\\BraveSoftware\\Brave-Browser\\",
+                "User Data\\Default\\Login Data"
+            ),
+            concat!(
+                "C:\\Users\\bob\\AppData\\Roaming\\Opera Software\\Opera Stable\\",
+                "Default\\Network\\Cookies"
+            ),
             "C:\\Users\\bob\\AppData\\Local\\Vivaldi\\User Data\\Profile 1\\Web Data",
-            "C:\\Users\\bob\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Login Data For Account",
+            concat!(
+                "C:\\Users\\bob\\AppData\\Local\\Microsoft\\Edge\\User Data\\",
+                "Default\\Login Data For Account"
+            ),
             "C:\\Users\\bob\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Account Web Data",
-            "C:\\Users\\bob\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data-journal",
-            "C:\\Users\\bob\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Network\\Cookies-wal",
+            concat!(
+                "C:\\Users\\bob\\AppData\\Local\\Google\\Chrome\\User Data\\",
+                "Default\\Login Data-journal"
+            ),
+            concat!(
+                "C:\\Users\\bob\\AppData\\Local\\Google\\Chrome\\User Data\\",
+                "Default\\Network\\Cookies-wal"
+            ),
             "C:\\Users\\bob\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extension Cookies",
-            "C:\\Users\\bob\\AppData\\Local\\Yandex\\YandexBrowser\\User Data\\Default\\Ya Passman Data",
-            "C:\\Users\\bob\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\x.default\\logins-backup.json",
-            "C:\\Users\\bob\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\x.default\\signedInUser.json",
-            "C:\\Users\\bob\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\x.default\\sessionstore.jsonlz4",
-            "C:\\Users\\bob\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\x.default\\sessionstore-backups\\recovery.jsonlz4",
-            "C:\\Users\\bob\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\x.default\\cookies.sqlite-wal",
+            concat!(
+                "C:\\Users\\bob\\AppData\\Local\\Yandex\\YandexBrowser\\User Data\\",
+                "Default\\Ya Passman Data"
+            ),
+            concat!(
+                "C:\\Users\\bob\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\",
+                "x.default\\logins-backup.json"
+            ),
+            concat!(
+                "C:\\Users\\bob\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\",
+                "x.default\\signedInUser.json"
+            ),
+            concat!(
+                "C:\\Users\\bob\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\",
+                "x.default\\sessionstore.jsonlz4"
+            ),
+            concat!(
+                "C:\\Users\\bob\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\",
+                "x.default\\sessionstore-backups\\recovery.jsonlz4"
+            ),
+            concat!(
+                "C:\\Users\\bob\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\",
+                "x.default\\cookies.sqlite-wal"
+            ),
             "C:\\Users\\bob\\Downloads\\cookies.txt",
         ] {
-            assert!(is_secret_path(p), "{p} was allowed");
+            assert!(is_secret_path(path), "{path} was allowed");
         }
-        for p in [
+        for path in [
             "C:\\Users\\bob\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Preferences",
             "C:\\Users\\bob\\AppData\\Local\\Google\\Chrome\\User Data\\Crashpad\\reports\\a.dmp",
             "C:\\Users\\bob\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\History",
@@ -544,13 +593,13 @@ mod tests {
             "C:\\Users\\bob\\AppData\\Local\\Packages\\App_123\\LocalState\\settings.dat",
             "C:\\Users\\bob\\Documents\\cookies recipe.txt",
         ] {
-            assert!(!is_secret_path(p), "{p} was blocked");
+            assert!(!is_secret_path(path), "{path} was blocked");
         }
     }
 
     #[test]
     fn saved_logins_from_other_tools_are_secret() {
-        for p in [
+        for path in [
             "C:\\Users\\bob\\AppData\\Roaming\\FileZilla\\sitemanager.xml",
             "C:\\Users\\bob\\AppData\\Roaming\\FileZilla\\recentservers.xml",
             "C:\\Users\\bob\\AppData\\Roaming\\WinSCP.ini",
@@ -598,9 +647,9 @@ mod tests {
             "C:\\Windows\\Panther\\Unattend\\unattended.xml",
             "C:\\Windows\\System32\\Sysprep\\sysprep.xml",
         ] {
-            assert!(is_secret_path(p), "{p} was allowed");
+            assert!(is_secret_path(path), "{path} was allowed");
         }
-        for p in [
+        for path in [
             "C:\\Users\\bob\\AppData\\Roaming\\FileZilla\\filezilla.xml",
             "C:\\Users\\bob\\AppData\\Roaming\\gcloud\\logs\\2026.10.19\\a.log",
             "C:\\Users\\bob\\AppData\\Roaming\\gcloud\\configurations\\config_default",
@@ -617,57 +666,72 @@ mod tests {
             "C:\\Program Files\\WireGuard\\log.bin",
             "C:\\Windows\\Panther\\setupact.log",
         ] {
-            assert!(!is_secret_path(p), "{p} was blocked");
+            assert!(!is_secret_path(path), "{path} was blocked");
         }
     }
 
     #[test]
     fn docker_settings_are_readable_but_its_logins_are_not() {
-        for p in [
+        for path in [
             "C:\\Users\\bob\\.docker\\config.json",
             "C:\\Users\\bob\\.docker\\key.pem",
             "C:\\Users\\bob\\.docker\\contexts\\meta\\abc\\meta.json",
             "C:\\Users\\bob\\.docker\\machine\\certs\\key.pem",
             "C:\\Users\\bob\\.docker",
         ] {
-            assert!(is_secret_path(p), "{p} was allowed");
+            assert!(is_secret_path(path), "{path} was allowed");
         }
-        for p in [
+        for path in [
             "C:\\Users\\bob\\.docker\\daemon.json",
             "C:\\Users\\bob\\.DOCKER\\features.json",
             "C:\\Users\\bob\\AppData\\Local\\Docker\\log\\vm\\dockerd.log",
         ] {
-            assert!(!is_secret_path(p), "{p} was blocked");
+            assert!(!is_secret_path(path), "{path} was blocked");
         }
     }
 
     #[test]
     fn history_keys_and_browser_storage_are_secret() {
-        for p in [
-            "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine\\ConsoleHost_history.txt",
-            "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine\\Visual Studio Code Host_history.txt",
+        for path in [
+            concat!(
+                "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\",
+                "PSReadLine\\ConsoleHost_history.txt"
+            ),
+            concat!(
+                "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\",
+                "PSReadLine\\Visual Studio Code Host_history.txt"
+            ),
             "C:\\Users\\bob\\certs\\server.key",
             "C:\\Users\\bob\\certs\\server.pem",
             "C:\\Users\\bob\\OpenVPN\\config\\work.ovpn",
-            "C:\\Users\\bob\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Local Storage\\leveldb\\000003.log",
-            "C:\\Users\\bob\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\IndexedDB\\x.leveldb\\CURRENT",
+            concat!(
+                "C:\\Users\\bob\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\",
+                "Local Storage\\leveldb\\000003.log"
+            ),
+            concat!(
+                "C:\\Users\\bob\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\",
+                "IndexedDB\\x.leveldb\\CURRENT"
+            ),
             "C:\\Users\\bob\\AppData\\Roaming\\Slack\\Local Storage\\leveldb\\LOG",
         ] {
-            assert!(is_secret_path(p), "{p} was allowed");
+            assert!(is_secret_path(path), "{path} was allowed");
         }
-        for p in [
-            "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine\\notes.txt",
+        for path in [
+            concat!(
+                "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\",
+                "PSReadLine\\notes.txt"
+            ),
             "C:\\Users\\bob\\certs\\server.crt",
             "C:\\Users\\bob\\Documents\\keyboard.txt",
             "C:\\Users\\bob\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Preferences",
         ] {
-            assert!(!is_secret_path(p), "{p} was blocked");
+            assert!(!is_secret_path(path), "{path} was blocked");
         }
     }
 
     #[test]
     fn crash_dumps_and_logs_stay_readable() {
-        for p in [
+        for path in [
             "C:\\Windows\\MEMORY.DMP",
             "C:\\Windows\\Minidump\\101926-12345-01.dmp",
             "C:\\Windows\\LiveKernelReports\\WATCHDOG\\a.dmp",
@@ -678,7 +742,7 @@ mod tests {
             "C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportArchive\\a\\Report.wer",
             "C:\\Users\\bob\\Downloads\\setup.msi",
         ] {
-            assert!(!is_secret_path(p), "{p} was blocked");
+            assert!(!is_secret_path(path), "{path} was blocked");
         }
     }
 
@@ -794,7 +858,8 @@ mod tests {
                 assert_eq!(
                     msg,
                     format!(
-                        "{kind}: won't change {path} because Handoff keeps its settings and logs there"
+                        "{kind}: won't change {path} \
+                         because Handoff keeps its settings and logs there"
                     )
                 );
             }
@@ -844,7 +909,7 @@ mod tests {
             let out = guard_delete_path(path);
             assert!(
                 out.as_ref()
-                    .is_err_and(|e| e.message.contains("won't delete")),
+                    .is_err_and(|err| err.message.contains("won't delete")),
                 "{path}: {out:?}"
             );
         }
@@ -859,7 +924,7 @@ mod tests {
         ] {
             let msg = guard_write_path("fs.write", path)
                 .err()
-                .map_or_default(|e| e.message);
+                .map_or_default(|err| err.message);
             assert_eq!(
                 msg,
                 format!("fs.write: won't change {path} because it can hold passwords or keys")
@@ -898,13 +963,15 @@ mod tests {
             for kind in ["fs.upload", "fs.write", "fs.mkdir"] {
                 let out = guard_write_path(kind, &target);
                 assert!(
-                    out.as_ref().is_err_and(|e| e.message.contains("SSH keys")),
+                    out.as_ref()
+                        .is_err_and(|err| err.message.contains("SSH keys")),
                     "{kind} {target}: {out:?}"
                 );
             }
             let out = guard_delete_path(&target);
             assert!(
-                out.as_ref().is_err_and(|e| e.message.contains("SSH keys")),
+                out.as_ref()
+                    .is_err_and(|err| err.message.contains("SSH keys")),
                 "delete {target}: {out:?}"
             );
         }
@@ -928,7 +995,7 @@ mod tests {
         let out = guard_write_path("fs.upload", &target);
         assert!(
             out.as_ref()
-                .is_err_and(|e| e.message.contains("can run on their own later")),
+                .is_err_and(|err| err.message.contains("can run on their own later")),
             "{out:?}"
         );
         assert!(guard_delete_path(&target).is_ok());

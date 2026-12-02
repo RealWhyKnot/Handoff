@@ -77,7 +77,7 @@ impl TunnelState {
         join_host_port(&self.dial_host, self.local_port)
     }
 
-    pub(super) fn enqueue(self: &Arc<Self>, stream_id: &str, f: Frame) {
+    pub(super) fn enqueue(self: &Arc<Self>, stream_id: &str, frame: Frame) {
         let tx = {
             let mut inner = self.lock();
             if inner.closed {
@@ -93,15 +93,16 @@ impl TunnelState {
                 tx
             }
         };
-        match tx.try_send(f) {
+        match tx.try_send(frame) {
             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-            Err(mpsc::error::TrySendError::Full(f)) => self.send_blocking(stream_id, tx, f),
+            Err(mpsc::error::TrySendError::Full(frame)) => self.send_blocking(stream_id, tx, frame),
         }
     }
 
-    fn send_blocking(&self, stream_id: &str, tx: mpsc::Sender<Frame>, f: Frame) {
-        let multi = tokio::runtime::Handle::try_current()
-            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    fn send_blocking(&self, stream_id: &str, tx: mpsc::Sender<Frame>, frame: Frame) {
+        let multi = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        });
         if !multi {
             tracing::info!(
                 "tunnel queue full tunnel={} stream={stream_id}; frame dropped",
@@ -113,7 +114,7 @@ impl TunnelState {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
                 tokio::select! {
-                    _ = tx.send(f) => {}
+                    _ = tx.send(frame) => {}
                     () = done.cancelled() => {}
                 }
             });
@@ -125,27 +126,27 @@ impl TunnelState {
             state: Arc::clone(&self),
             stream_id: stream_id.clone(),
         };
-        let mut s: Option<Arc<TunnelStream>> = None;
+        let mut stream: Option<Arc<TunnelStream>> = None;
         loop {
-            let f = tokio::select! {
+            let frame = tokio::select! {
                 () = self.done.cancelled() => {
-                    if let Some(s) = &s {
-                        s.close("tunnel closed");
+                    if let Some(active) = &stream {
+                        active.close("tunnel closed");
                     }
                     return;
                 }
-                f = rx.recv() => f,
+                frame = rx.recv() => frame,
             };
-            let Some(f) = f else {
+            let Some(frame) = frame else {
                 return;
             };
-            match f {
+            match frame {
                 Frame::StreamOpen => {
-                    if s.is_some() {
+                    if stream.is_some() {
                         continue;
                     }
                     match self.dial_stream(&stream_id).await {
-                        Ok(st) => s = Some(st),
+                        Ok(st) => stream = Some(st),
                         Err(err) => {
                             tracing::info!(
                                 "tunnel dial failed tunnel={} stream={stream_id}: {err}",
@@ -163,7 +164,7 @@ impl TunnelState {
                     }
                 }
                 Frame::Data(payload) => {
-                    let Some(st) = &s else {
+                    let Some(st) = &stream else {
                         continue;
                     };
                     if let Err(err) = st.write(&payload).await {
@@ -180,11 +181,11 @@ impl TunnelState {
                             )
                             .await;
                         st.close("write error");
-                        s = None;
+                        stream = None;
                     }
                 }
                 Frame::StreamClose(reason) => {
-                    if let Some(st) = &s {
+                    if let Some(st) = &stream {
                         st.close(&reason);
                     }
                     return;
@@ -209,7 +210,7 @@ impl TunnelState {
         let conn = match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(target.as_str()))
             .await
         {
-            Ok(Ok(c)) => c,
+            Ok(Ok(tcp)) => tcp,
             Ok(Err(err)) => return Err(format!("dial {target}: {}", go_dial_error(&target, &err))),
             Err(_) => return Err(format!("dial {target}: dial tcp {target}: i/o timeout")),
         };
@@ -241,28 +242,28 @@ impl TunnelState {
         Ok(stream)
     }
 
-    async fn read_pump(self: Arc<Self>, mut rd: OwnedReadHalf, s: Arc<TunnelStream>) {
+    async fn read_pump(self: Arc<Self>, mut rd: OwnedReadHalf, stream: Arc<TunnelStream>) {
         let mut buf = vec![0u8; READ_CHUNK];
         loop {
-            let res = tokio::select! {
-                () = s.cancel.cancelled() => break,
-                r = rd.read(&mut buf) => r,
+            let result = tokio::select! {
+                () = stream.cancel.cancelled() => break,
+                read_result = rd.read(&mut buf) => read_result,
             };
-            let reason = match res {
+            let reason = match result {
                 Ok(0) => "eof".to_string(),
-                Ok(n) => {
-                    if s.cancel.is_cancelled() {
+                Ok(bytes_read) => {
+                    if stream.cancel.is_cancelled() {
                         break;
                     }
                     if let Err(err) = self
                         .bridge
-                        .send_tunnel_data(&self.id, &s.id, &buf[..n])
+                        .send_tunnel_data(&self.id, &stream.id, &buf[..bytes_read])
                         .await
                     {
                         tracing::info!(
                             "tunnel send data failed tunnel={} stream={}: {err}",
                             self.id,
-                            s.id
+                            stream.id
                         );
                         break;
                     }
@@ -270,16 +271,16 @@ impl TunnelState {
                 }
                 Err(err) => format!("read error: {}", go_io_error(&err)),
             };
-            if !s.cancel.is_cancelled() {
+            if !stream.cancel.is_cancelled() {
                 let _ = self
                     .bridge
-                    .send_tunnel_stream_close(&self.id, &s.id, &reason)
+                    .send_tunnel_stream_close(&self.id, &stream.id, &reason)
                     .await;
             }
             tracing::info!(
                 "tunnel stream end tunnel={} stream={} reason={reason}",
                 self.id,
-                s.id
+                stream.id
             );
             break;
         }
@@ -287,25 +288,25 @@ impl TunnelState {
             let mut inner = self.lock();
             if inner
                 .streams
-                .get(&s.id)
-                .is_some_and(|existing| Arc::ptr_eq(existing, &s))
+                .get(&stream.id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &stream))
             {
-                inner.streams.remove(&s.id);
+                inner.streams.remove(&stream.id);
             }
         }
         drop(rd);
-        s.writer.lock().await.take();
+        stream.writer.lock().await.take();
     }
 
     pub fn close_all(&self, reason: &str) {
         let streams: Vec<Arc<TunnelStream>> = {
             let mut inner = self.lock();
             inner.closed = true;
-            inner.streams.drain().map(|(_, s)| s).collect()
+            inner.streams.drain().map(|(_, stream)| stream).collect()
         };
         self.done.cancel();
-        for s in streams {
-            s.close(reason);
+        for stream in streams {
+            stream.close(reason);
         }
         tracing::info!("tunnel close tunnel={} reason={reason}", self.id);
     }
@@ -316,12 +317,15 @@ impl TunnelStream {
         let write = async {
             let mut guard = self.writer.lock().await;
             match guard.as_mut() {
-                Some(w) => w.write_all(payload).await.map_err(|e| go_io_error(&e)),
+                Some(writer) => writer
+                    .write_all(payload)
+                    .await
+                    .map_err(|err| go_io_error(&err)),
                 None => Err("use of closed network connection".to_string()),
             }
         };
         match tokio::time::timeout(WRITE_DEADLINE, write).await {
-            Ok(r) => r,
+            Ok(result) => result,
             Err(_) => Err("i/o timeout".to_string()),
         }
     }
@@ -348,7 +352,7 @@ impl TunnelStream {
 
 fn strip_os_error(text: &str) -> String {
     match text.rfind(" (os error ") {
-        Some(i) if text.ends_with(')') => text[..i].to_string(),
+        Some(index) if text.ends_with(')') => text[..index].to_string(),
         _ => text.to_string(),
     }
 }

@@ -15,11 +15,14 @@ $svc = Get-Service -Name WlanSvc -ErrorAction SilentlyContinue
 } | ConvertTo-Json -Compress -Depth 3
 ";
 
-const PROXY: &str = r#"
+const PROXY: &str = concat!(
+    r#"
 $is = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 $p = Get-ItemProperty -LiteralPath $is -ErrorAction SilentlyContinue
 $flags = $null
-$conn = (Get-ItemProperty -LiteralPath "$is\Connections" -Name DefaultConnectionSettings -ErrorAction SilentlyContinue).DefaultConnectionSettings
+"#,
+    r#"$conn = (Get-ItemProperty -LiteralPath "$is\Connections" "#,
+    r#"-Name DefaultConnectionSettings -ErrorAction SilentlyContinue).DefaultConnectionSettings
 if ($conn -and $conn.Length -gt 8) { $flags = [int]$conn[8] }
 $wh = @(netsh winhttp show proxy 2>&1 | ForEach-Object { [string]$_ })
 $whCode = $LASTEXITCODE
@@ -40,10 +43,13 @@ $whCode = $LASTEXITCODE
         NO_PROXY = $env:NO_PROXY
     }
 } | ConvertTo-Json -Compress -Depth 4
-"#;
+"#,
+);
 
-const PROFILE: &str = r"
-$rows = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Sort-Object InterfaceIndex | ForEach-Object {
+const PROFILE: &str = concat!(
+    r"
+$rows = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ",
+    r"Sort-Object InterfaceIndex | ForEach-Object {
     [ordered]@{
         name = [string]$_.Name
         interface = [string]$_.InterfaceAlias
@@ -55,11 +61,12 @@ $rows = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Sort-Object I
     }
 })
 ConvertTo-Json -InputObject $rows -Compress -Depth 3
-";
+",
+);
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/net_diag.json"),
         vec![
             ("net.wifi", handler(net_wifi)),
@@ -72,7 +79,7 @@ pub fn register(r: &mut Router) {
 fn split_field(line: &str) -> Option<(String, String)> {
     let trimmed = line.trim_end();
     let (key, value) = match trimmed.find(" : ") {
-        Some(i) => (&trimmed[..i], &trimmed[i + 3..]),
+        Some(index) => (&trimmed[..index], &trimmed[index + 3..]),
         None => (trimmed.strip_suffix(" :")?, ""),
     };
     let key = key.trim();
@@ -82,13 +89,13 @@ fn split_field(line: &str) -> Option<(String, String)> {
     Some((key.to_string(), value.trim().to_string()))
 }
 
-fn number(s: &str) -> Value {
-    let t = s.trim().trim_end_matches('%').trim();
-    if let Ok(n) = t.parse::<i64>() {
-        return json!(n);
+fn number(raw: &str) -> Value {
+    let trimmed = raw.trim().trim_end_matches('%').trim();
+    if let Ok(integer) = trimmed.parse::<i64>() {
+        return json!(integer);
     }
-    match t.parse::<f64>() {
-        Ok(f) if f.is_finite() => json!(f),
+    match trimmed.parse::<f64>() {
+        Ok(float_value) if float_value.is_finite() => json!(float_value),
         _ => Value::Null,
     }
 }
@@ -151,12 +158,12 @@ pub fn parse_wifi_interfaces(lines: &[String]) -> Vec<Value> {
                 row.insert(name.to_string(), Value::String(value));
             }
             None => {
-                if let Some(m) = row
+                if let Some(other) = row
                     .entry("other")
                     .or_insert_with(|| Value::Object(Map::new()))
                     .as_object_mut()
                 {
-                    m.insert(key, Value::String(value));
+                    other.insert(key, Value::String(value));
                 }
             }
         }
@@ -167,20 +174,24 @@ pub fn parse_wifi_interfaces(lines: &[String]) -> Vec<Value> {
     out
 }
 
-fn lines_of(v: &Value, key: &str) -> Vec<String> {
-    v.get(key).and_then(Value::as_array).map_or_default(|a| {
-        a.iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect()
-    })
+fn lines_of(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map_or_default(|array| {
+            array
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
 }
 
 fn joined_text(lines: &[String]) -> String {
     lines
         .iter()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -220,13 +231,15 @@ async fn net_wifi(ctx: Ctx, _args: Args) -> CapResult {
 pub fn parse_winhttp(lines: &[String]) -> Value {
     let direct = lines
         .iter()
-        .any(|l| l.to_ascii_lowercase().contains("direct access"));
+        .any(|line| line.to_ascii_lowercase().contains("direct access"));
     let mut server = Value::Null;
     let mut bypass = Value::Null;
     for line in lines {
-        let Some(i) = line.find(':') else { continue };
-        let key = line[..i].trim().to_ascii_lowercase();
-        let value = line[i + 1..].trim();
+        let Some(colon) = line.find(':') else {
+            continue;
+        };
+        let key = line[..colon].trim().to_ascii_lowercase();
+        let value = line[colon + 1..].trim();
         if value.is_empty() {
             continue;
         }
@@ -258,10 +271,10 @@ pub fn shape_proxy(raw: &Value) -> Value {
     let env: Map<String, Value> = raw
         .get("environment")
         .and_then(Value::as_object)
-        .map_or_default(|m| {
-            m.iter()
-                .filter(|(_, v)| v.as_str().is_some_and(|s| !s.is_empty()))
-                .map(|(k, v)| (k.clone(), v.clone()))
+        .map_or_default(|map| {
+            map.iter()
+                .filter(|(_, value)| value.as_str().is_some_and(|text| !text.is_empty()))
+                .map(|(key, value)| (key.clone(), value.clone()))
                 .collect()
         });
     json!({
@@ -325,19 +338,19 @@ There is 2 interface on the system:
     fn wifi_output_is_parsed_per_interface() {
         let got = parse_wifi_interfaces(&lines(CONNECTED));
         assert_eq!(got.len(), 2);
-        let w = &got[0];
-        assert_eq!(w["name"], "Wi-Fi");
-        assert_eq!(w["ssid"], "Home : Upstairs");
-        assert_eq!(w["bssid"], "6c:5a:b0:aa:bb:cc");
-        assert_eq!(w["mac"], "a4:c3:f0:12:34:56");
-        assert_eq!(w["band"], "5 GHz");
-        assert_eq!(w["channel"], 44);
-        assert_eq!(w["signal_percent"], 92);
-        assert_eq!(w["rssi_dbm"], -48);
-        assert_eq!(w["receive_mbps"], 1201);
-        assert_eq!(w["transmit_mbps"], 960.5);
-        assert_eq!(w["radio_type"], "802.11ax");
-        assert_eq!(w["other"]["QoS MSCS Configured"], "0");
+        let interface = &got[0];
+        assert_eq!(interface["name"], "Wi-Fi");
+        assert_eq!(interface["ssid"], "Home : Upstairs");
+        assert_eq!(interface["bssid"], "6c:5a:b0:aa:bb:cc");
+        assert_eq!(interface["mac"], "a4:c3:f0:12:34:56");
+        assert_eq!(interface["band"], "5 GHz");
+        assert_eq!(interface["channel"], 44);
+        assert_eq!(interface["signal_percent"], 92);
+        assert_eq!(interface["rssi_dbm"], -48);
+        assert_eq!(interface["receive_mbps"], 1201);
+        assert_eq!(interface["transmit_mbps"], 960.5);
+        assert_eq!(interface["radio_type"], "802.11ax");
+        assert_eq!(interface["other"]["QoS MSCS Configured"], "0");
         assert_eq!(got[1]["state"], "disconnected");
         assert!(got[1].get("ssid").is_none());
     }
@@ -371,7 +384,8 @@ There is 2 interface on the system:
         assert_eq!(direct["direct"], true);
         assert!(direct["proxy_server"].is_null());
         let proxied = parse_winhttp(&lines(
-            "Current WinHTTP proxy settings:\n\n    Proxy Server(s) :  proxy.corp:8080\n    Bypass List     :  <local>;*.corp\n",
+            "Current WinHTTP proxy settings:\n\n    \
+             Proxy Server(s) :  proxy.corp:8080\n    Bypass List     :  <local>;*.corp\n",
         ));
         assert_eq!(proxied["direct"], false);
         assert_eq!(proxied["proxy_server"], "proxy.corp:8080");
@@ -394,10 +408,10 @@ There is 2 interface on the system:
 
     #[test]
     fn registers_the_network_diagnostics_with_time_limits() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["net.profile", "net.proxy", "net.wifi"]);
-        for spec in r.specs() {
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(router.kinds(), vec!["net.profile", "net.proxy", "net.wifi"]);
+        for spec in router.specs() {
             assert!(!spec.label.is_empty() && !spec.risky, "{}", spec.kind);
             assert!(spec.default_timeout_ms > 0, "{}", spec.kind);
         }

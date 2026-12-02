@@ -41,25 +41,26 @@ impl Matcher {
 
     fn find(&self, line: &str) -> Option<usize> {
         match self {
-            Matcher::Exact(t) => line.find(t.as_str()),
-            Matcher::Ascii(t) => {
-                let h = line.as_bytes();
-                if t.is_empty() || t.len() > h.len() {
+            Matcher::Exact(needle) => line.find(needle.as_str()),
+            Matcher::Ascii(needle) => {
+                let haystack = line.as_bytes();
+                if needle.is_empty() || needle.len() > haystack.len() {
                     return None;
                 }
-                let first = t[0];
-                (0..=h.len() - t.len()).find(|&i| {
-                    h[i].to_ascii_lowercase() == first && h[i..i + t.len()].eq_ignore_ascii_case(t)
+                let first = needle[0];
+                (0..=haystack.len() - needle.len()).find(|&index| {
+                    haystack[index].to_ascii_lowercase() == first
+                        && haystack[index..index + needle.len()].eq_ignore_ascii_case(needle)
                 })
             }
-            Matcher::Fold(t) => {
+            Matcher::Fold(needle) => {
                 let lower = line.to_lowercase();
-                let i = lower.find(t.as_str())?;
-                let chars = lower[..i].chars().count();
+                let index = lower.find(needle.as_str())?;
+                let chars = lower[..index].chars().count();
                 Some(
                     line.char_indices()
                         .nth(chars)
-                        .map_or(line.len(), |(b, _)| b),
+                        .map_or(line.len(), |(byte_index, _)| byte_index),
                 )
             }
         }

@@ -17,9 +17,9 @@ const TCP_TEST_WINDOW: Duration = Duration::from_secs(60);
 
 static TCP_TESTS: LazyLock<Mutex<Vec<Instant>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     super::register_specs(
-        r,
+        router,
         include_str!("specs/net_probes.json"),
         vec![
             ("net.ping", handler(net_ping)),
@@ -30,12 +30,12 @@ pub fn register(r: &mut Router) {
 }
 
 #[must_use]
-pub fn valid_target(s: &str) -> bool {
-    s.parse::<IpAddr>().is_ok() || valid_hostname(s)
+pub fn valid_target(raw: &str) -> bool {
+    raw.parse::<IpAddr>().is_ok() || valid_hostname(raw)
 }
 
-fn valid_hostname(s: &str) -> bool {
-    let name = s.strip_suffix('.').unwrap_or(s);
+fn valid_hostname(raw: &str) -> bool {
+    let name = raw.strip_suffix('.').unwrap_or(raw);
     if name.is_empty() || name.len() > 253 {
         return false;
     }
@@ -46,17 +46,17 @@ fn valid_hostname(s: &str) -> bool {
             && !label.ends_with('-')
             && label
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     });
     let last = name.rsplit('.').next().unwrap_or(name);
-    labels_ok && !last.bytes().all(|b| b.is_ascii_digit())
+    labels_ok && !last.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn take_tcp_test_slot(now: Instant) -> Result<(), HandlerError> {
     let mut history = TCP_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    history.retain(|t| now.saturating_duration_since(*t) < TCP_TEST_WINDOW);
+    history.retain(|when| now.saturating_duration_since(*when) < TCP_TEST_WINDOW);
     if history.len() >= TCP_TEST_LIMIT {
         return Err(HandlerError::plain(format!(
             "net.tcp-test: rate limit reached ({TCP_TEST_LIMIT} per minute)"
@@ -78,7 +78,11 @@ pub fn ping_script(args: &Args) -> Result<String, HandlerError> {
     }
     let target = ps_single_quote(&target);
     Ok(format!(
-        "Test-Connection -ComputerName {target} -Count {count} -ErrorAction SilentlyContinue |\n\t\tForEach-Object {{ [Console]::Error.WriteLine(('Reply from {{0}}: {{1}} ms' -f $_.Address, $_.ResponseTime)); $_ }} |\n\t\tSelect-Object Address,@{{n='ResponseTimeMs';e={{$_.ResponseTime}}}},StatusCode |\n\t\tConvertTo-Json -Compress"
+        "Test-Connection -ComputerName {target} -Count {count} -ErrorAction SilentlyContinue |\n\
+         \t\tForEach-Object {{ [Console]::Error.WriteLine(('Reply from {{0}}: {{1}} ms' \
+         -f $_.Address, $_.ResponseTime)); $_ }} |\n\
+         \t\tSelect-Object Address,@{{n='ResponseTimeMs';e={{$_.ResponseTime}}}},StatusCode |\n\
+         \t\tConvertTo-Json -Compress"
     ))
 }
 
@@ -89,7 +93,11 @@ pub fn trace_script(args: &Args) -> Result<String, HandlerError> {
     }
     let target = ps_single_quote(&target);
     Ok(format!(
-        "Test-NetConnection -ComputerName {target} -TraceRoute -InformationLevel Detailed -WarningAction SilentlyContinue |\n\t\tSelect-Object ComputerName,RemoteAddress,PingSucceeded,PingReplyDetails,TraceRoute |\n\t\tConvertTo-Json -Compress -Depth 4"
+        "Test-NetConnection -ComputerName {target} -TraceRoute -InformationLevel Detailed \
+         -WarningAction SilentlyContinue |\n\
+         \t\tSelect-Object ComputerName,RemoteAddress,PingSucceeded,PingReplyDetails,\
+         TraceRoute |\n\
+         \t\tConvertTo-Json -Compress -Depth 4"
     ))
 }
 
@@ -143,7 +151,7 @@ fn join_host_port(host: &str, port: i64) -> String {
 fn dial_error_text(err: &std::io::Error) -> String {
     let text = err.to_string();
     let text = match text.rfind(" (os error ") {
-        Some(i) => text[..i].to_string(),
+        Some(index) => text[..index].to_string(),
         None => text,
     };
     format!("connectex: {text}")
@@ -164,7 +172,7 @@ fn fail_fast_on_loopback(socket: &TcpSocket, target: &SocketAddr) {
     #[link(name = "ws2_32")]
     unsafe extern "system" {
         fn WSAIoctl(
-            s: usize,
+            socket: usize,
             code: u32,
             input: *const std::ffi::c_void,
             input_len: u32,
@@ -177,8 +185,8 @@ fn fail_fast_on_loopback(socket: &TcpSocket, target: &SocketAddr) {
     }
 
     let loopback = match target.ip() {
-        IpAddr::V4(a) => a.octets()[0] == 127,
-        IpAddr::V6(a) => a == std::net::Ipv6Addr::LOCALHOST,
+        IpAddr::V4(address) => address.octets()[0] == 127,
+        IpAddr::V6(address) => address == std::net::Ipv6Addr::LOCALHOST,
     };
     if !loopback {
         return;
@@ -194,7 +202,7 @@ fn fail_fast_on_loopback(socket: &TcpSocket, target: &SocketAddr) {
         return;
     };
     let mut returned = 0u32;
-    // SAFETY: raw is this live socket's handle, params outlives the call and params_len is its size.
+    // SAFETY: raw is this live socket handle, params outlives the call and params_len is its size.
     unsafe {
         WSAIoctl(
             raw,
@@ -228,24 +236,29 @@ async fn dial_serial(
     timeout: Duration,
 ) -> Result<TcpStream, String> {
     let deadline = Instant::now() + timeout;
-    let first_is_v4 = addrs.first().is_none_or(|a| is_v4(*a));
+    let first_is_v4 = addrs.first().is_none_or(|address| is_v4(*address));
     let mut ordered: Vec<IpAddr> = addrs
         .iter()
         .copied()
-        .filter(|a| is_v4(*a) == first_is_v4)
+        .filter(|address| is_v4(*address) == first_is_v4)
         .collect();
-    ordered.extend(addrs.iter().copied().filter(|a| is_v4(*a) != first_is_v4));
+    ordered.extend(
+        addrs
+            .iter()
+            .copied()
+            .filter(|address| is_v4(*address) != first_is_v4),
+    );
 
     let mut first_err: Option<String> = None;
     let total = ordered.len();
-    for (i, ip) in ordered.into_iter().enumerate() {
+    for (index, ip) in ordered.into_iter().enumerate() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let shown = join_host_port(&ip_string(ip), i64::from(port));
         if remaining.is_zero() {
-            let e = format!("dial tcp {shown}: i/o timeout");
-            return Err(first_err.unwrap_or(e));
+            let err = format!("dial tcp {shown}: i/o timeout");
+            return Err(first_err.unwrap_or(err));
         }
-        let left = u32::try_from(total - i).unwrap_or(u32::MAX);
+        let left = u32::try_from(total - index).unwrap_or(u32::MAX);
         let mut slice = remaining / left;
         let sane = Duration::from_secs(2);
         if slice < sane {
@@ -254,16 +267,16 @@ async fn dial_serial(
         let target = SocketAddr::new(ip, port);
         let attempt: Result<(), String> = tokio::select! {
             () = cancel.cancelled() => Err(format!("dial tcp {shown}: operation was canceled")),
-            r = tokio::time::timeout(slice, connect_one(target)) => match r {
+            result = tokio::time::timeout(slice, connect_one(target)) => match result {
                 Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(e)) => Err(format!("dial tcp {shown}: {}", dial_error_text(&e))),
+                Ok(Err(err)) => Err(format!("dial tcp {shown}: {}", dial_error_text(&err))),
                 Err(_) => Err(format!("dial tcp {shown}: i/o timeout")),
             },
         };
-        if let Err(e) = attempt
+        if let Err(err) = attempt
             && first_err.is_none()
         {
-            first_err = Some(e);
+            first_err = Some(err);
         }
     }
     Err(first_err.unwrap_or_else(|| "dial tcp: no addresses".to_string()))
@@ -281,13 +294,13 @@ pub async fn tcp_test(cancel: &CancellationToken, opts: &TcpTestOptions) -> Valu
     let deadline = tokio::time::Instant::now() + timeout;
     let looked_up = lookup_ip_addrs(cancel, &opts.target, Some(deadline)).await;
     let (addrs, lookup_err) = match looked_up {
-        Ok(a) => (a, None),
-        Err(e) => (Vec::new(), Some(e)),
+        Ok(resolved) => (resolved, None),
+        Err(err) => (Vec::new(), Some(err)),
     };
-    let resolved: Vec<String> = addrs.iter().map(|a| ip_string(*a)).collect();
+    let resolved: Vec<String> = addrs.iter().map(|address| ip_string(*address)).collect();
     result.insert("resolved_addresses".into(), json!(resolved));
-    if let Some(e) = lookup_err {
-        result.insert("error".into(), json!(e));
+    if let Some(err) = lookup_err {
+        result.insert("error".into(), json!(err));
         result.insert(
             "elapsed_ms".into(),
             json!(crate::util::millis_i64(start.elapsed())),
@@ -309,8 +322,8 @@ pub async fn tcp_test(cancel: &CancellationToken, opts: &TcpTestOptions) -> Valu
     )
     .await
     {
-        Err(e) => {
-            result.insert("error".into(), json!(e));
+        Err(err) => {
+            result.insert("error".into(), json!(err));
             result.insert(
                 "elapsed_ms".into(),
                 json!(crate::util::millis_i64(start.elapsed())),
@@ -345,23 +358,26 @@ mod tests {
 
     static LIMIT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
-    fn msg<T>(r: Result<T, HandlerError>) -> String {
-        match r {
+    fn msg<Output>(result: Result<Output, HandlerError>) -> String {
+        match result {
             Ok(_) => panic!("expected an error"),
-            Err(e) => e.message,
+            Err(err) => err.message,
         }
     }
 
     #[test]
     fn registers_the_probe_kinds() {
-        let mut r = Router::new();
-        register(&mut r);
-        assert_eq!(r.kinds(), vec!["net.ping", "net.tcp-test", "net.trace"]);
-        for spec in r.specs() {
+        let mut router = Router::new();
+        register(&mut router);
+        assert_eq!(
+            router.kinds(),
+            vec!["net.ping", "net.tcp-test", "net.trace"]
+        );
+        for spec in router.specs() {
             assert!(!spec.label.is_empty(), "{} has no label", spec.kind);
         }
     }
@@ -417,10 +433,10 @@ mod tests {
         ] {
             assert!(!valid_target(bad), "{bad:?}");
         }
-        for q in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
-            let hostile = format!("x{q};calc;{q}");
+        for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let hostile = format!("x{quote};calc;{quote}");
             assert!(!valid_target(&hostile), "{hostile:?}");
-            assert!(!valid_target(&format!("ex{q}ample.com")), "{q:?}");
+            assert!(!valid_target(&format!("ex{quote}ample.com")), "{quote:?}");
         }
         assert!(!valid_target("b\u{fc}cher.example"));
         let label = "a".repeat(63);
@@ -434,14 +450,16 @@ mod tests {
 
     #[test]
     fn scripts_quote_the_target() {
-        let s = ping_script(&args(json!({"target": "2001:db8::1"}))).unwrap();
-        assert!(s.starts_with("Test-Connection -ComputerName '2001:db8::1' -Count 4 "));
-        let s = trace_script(&args(json!({"target": "_sip._tcp.example.com"}))).unwrap();
+        let script = ping_script(&args(json!({"target": "2001:db8::1"}))).unwrap();
+        assert!(script.starts_with("Test-Connection -ComputerName '2001:db8::1' -Count 4 "));
+        let script = trace_script(&args(json!({"target": "_sip._tcp.example.com"}))).unwrap();
         assert!(
-            s.starts_with("Test-NetConnection -ComputerName '_sip._tcp.example.com' -TraceRoute")
+            script.starts_with(
+                "Test-NetConnection -ComputerName '_sip._tcp.example.com' -TraceRoute"
+            )
         );
-        for q in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
-            let target = format!("x{q};calc;{q}");
+        for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let target = format!("x{quote};calc;{quote}");
             assert!(ping_script(&args(json!({ "target": target }))).is_err());
             assert!(trace_script(&args(json!({ "target": target }))).is_err());
         }
@@ -473,16 +491,16 @@ mod tests {
     #[tokio::test]
     async fn the_handler_refuses_once_the_limit_is_hit() {
         let _serial = LIMIT_TESTS.lock().await;
-        let mut r = Router::new();
-        register(&mut r);
+        let mut router = Router::new();
+        register(&mut router);
         {
-            let mut h = TCP_TESTS
+            let mut history = TCP_TESTS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            h.clear();
-            h.extend(std::iter::repeat_n(Instant::now(), TCP_TEST_LIMIT));
+            history.clear();
+            history.extend(std::iter::repeat_n(Instant::now(), TCP_TEST_LIMIT));
         }
-        let out = r
+        let out = router
             .dispatch(
                 Ctx::default(),
                 "net.tcp-test",
@@ -499,18 +517,18 @@ mod tests {
 
     #[test]
     fn ping_script_clamps_count_and_validates_target() {
-        let s = ping_script(&args(json!({"target": "1.1.1.1", "count": 3}))).unwrap();
-        assert!(s.starts_with(
+        let script = ping_script(&args(json!({"target": "1.1.1.1", "count": 3}))).unwrap();
+        assert!(script.starts_with(
             "Test-Connection -ComputerName '1.1.1.1' -Count 3 -ErrorAction SilentlyContinue |"
         ));
-        assert!(s.contains(
+        assert!(script.contains(
             "Select-Object Address,@{n='ResponseTimeMs';e={$_.ResponseTime}},StatusCode |"
         ));
-        assert!(s.contains("[Console]::Error.WriteLine(('Reply from {0}: {1} ms'"));
-        let s = ping_script(&args(json!({"target": "1.1.1.1", "count": 99}))).unwrap();
-        assert!(s.contains("-Count 4 "));
-        let s = ping_script(&args(json!({"target": "1.1.1.1", "count": 0}))).unwrap();
-        assert!(s.contains("-Count 4 "));
+        assert!(script.contains("[Console]::Error.WriteLine(('Reply from {0}: {1} ms'"));
+        let script = ping_script(&args(json!({"target": "1.1.1.1", "count": 99}))).unwrap();
+        assert!(script.contains("-Count 4 "));
+        let script = ping_script(&args(json!({"target": "1.1.1.1", "count": 0}))).unwrap();
+        assert!(script.contains("-Count 4 "));
         assert_eq!(
             msg(ping_script(&args(json!({"target": "a;b"})))),
             "net.ping: invalid 'target'"
@@ -520,9 +538,9 @@ mod tests {
 
     #[test]
     fn trace_script_validates_target() {
-        let s = trace_script(&args(json!({"target": "example.com"}))).unwrap();
-        assert!(s.contains("-ComputerName 'example.com' -TraceRoute"));
-        assert!(s.ends_with("ConvertTo-Json -Compress -Depth 4"));
+        let script = trace_script(&args(json!({"target": "example.com"}))).unwrap();
+        assert!(script.contains("-ComputerName 'example.com' -TraceRoute"));
+        assert!(script.ends_with("ConvertTo-Json -Compress -Depth 4"));
         assert_eq!(
             msg(trace_script(&args(json!({"target": "x y"})))),
             "net.trace: invalid 'target'"
@@ -556,18 +574,18 @@ mod tests {
 
     #[test]
     fn parse_tcp_test_options_rejects_bad_input() {
-        let m = msg(parse_tcp_test_options(&args(
+        let error_message = msg(parse_tcp_test_options(&args(
             json!({"target": "example.com; rm", "port": 443}),
         )));
-        assert!(m.contains("target"), "{m}");
-        let m = msg(parse_tcp_test_options(&args(
+        assert!(error_message.contains("target"), "{error_message}");
+        let error_message = msg(parse_tcp_test_options(&args(
             json!({"target": "example.com", "port": 70000}),
         )));
-        assert!(m.contains("port"), "{m}");
-        let m = msg(parse_tcp_test_options(&args(
+        assert!(error_message.contains("port"), "{error_message}");
+        let error_message = msg(parse_tcp_test_options(&args(
             json!({"target": "example.com"}),
         )));
-        assert!(m.contains("port"), "{m}");
+        assert!(error_message.contains("port"), "{error_message}");
     }
 
     #[tokio::test]
@@ -599,8 +617,8 @@ mod tests {
     #[tokio::test]
     async fn tcp_test_reports_a_refused_port_without_erroring() {
         let port = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            l.local_addr().unwrap().port()
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
         };
         let out = tcp_test(
             &CancellationToken::new(),

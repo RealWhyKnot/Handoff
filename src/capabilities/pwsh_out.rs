@@ -5,22 +5,24 @@ use crate::dispatch::{CapResult, Failure, Handler, HandlerError, handler};
 
 use super::pwsh;
 
-pub fn normalize(v: Value) -> Value {
-    match v {
-        Value::String(s) => match ms_json_date(&s) {
+pub fn normalize(value: Value) -> Value {
+    match value {
+        Value::String(text) => match ms_json_date(&text) {
             Some(iso) => Value::String(iso),
-            None => Value::String(s),
+            None => Value::String(text),
         },
         Value::Array(items) => Value::Array(items.into_iter().map(normalize).collect()),
-        Value::Object(map) => {
-            Value::Object(map.into_iter().map(|(k, v)| (k, normalize(v))).collect())
-        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, normalize(value)))
+                .collect(),
+        ),
         other => other,
     }
 }
 
-pub fn ms_json_date(s: &str) -> Option<String> {
-    let inner = s.strip_prefix("/Date(")?.strip_suffix(")/")?;
+pub fn ms_json_date(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix("/Date(")?.strip_suffix(")/")?;
     let body = inner.strip_prefix('-').unwrap_or(inner);
     let digits = body.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 || digits > 15 {
@@ -28,8 +30,10 @@ pub fn ms_json_date(s: &str) -> Option<String> {
     }
     let offset = &body[digits..];
     if !offset.is_empty() {
-        let b = offset.as_bytes();
-        if b.len() != 5 || !(b[0] == b'+' || b[0] == b'-') || !b[1..].iter().all(u8::is_ascii_digit)
+        let bytes = offset.as_bytes();
+        if bytes.len() != 5
+            || !(bytes[0] == b'+' || bytes[0] == b'-')
+            || !bytes[1..].iter().all(u8::is_ascii_digit)
         {
             return None;
         }
@@ -83,7 +87,7 @@ mod tests {
 
     #[test]
     fn near_misses_are_left_alone() {
-        for s in [
+        for raw in [
             "/Date()/",
             "/Date(abc)/",
             "/Date(12)/ ",
@@ -93,16 +97,22 @@ mod tests {
             "/Date(12-01000)/",
             "/Date(99999999999999999999)/",
         ] {
-            assert_eq!(ms_json_date(s), None, "{s}");
+            assert_eq!(ms_json_date(raw), None, "{raw}");
         }
     }
 
     #[test]
     fn normalize_walks_nested_values() {
-        let v = parse_json(br#"[{"CreationDate":"\/Date(0)\/","Name":"x","n":3,"inner":{"d":["\/Date(1000)\/"]}}]"#)
-            .unwrap();
+        let parsed = parse_json(
+            concat!(
+                r#"[{"CreationDate":"\/Date(0)\/","Name":"x","n":3,"#,
+                r#""inner":{"d":["\/Date(1000)\/"]}}]"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         assert_eq!(
-            v,
+            parsed,
             json!([{"CreationDate": "1970-01-01T00:00:00.000Z", "Name": "x", "n": 3,
                     "inner": {"d": ["1970-01-01T00:00:01.000Z"]}}])
         );
@@ -111,13 +121,14 @@ mod tests {
     #[tokio::test]
     async fn windows_powershell_dates_are_normalized_end_to_end() {
         if cfg!(windows) {
-            let v = run_pwsh_json(
-                &CancellationToken::new(),
-                "[ordered]@{when = [datetime]::new(2020,1,2,3,4,5,[DateTimeKind]::Utc)} | ConvertTo-Json -Compress",
-            )
-            .await
-            .unwrap();
-            assert_eq!(v["when"], json!("2020-01-02T03:04:05.000Z"));
+            let script = concat!(
+                "[ordered]@{when = [datetime]::new(2020,1,2,3,4,5,[DateTimeKind]::Utc)} ",
+                "| ConvertTo-Json -Compress",
+            );
+            let parsed = run_pwsh_json(&CancellationToken::new(), script)
+                .await
+                .unwrap();
+            assert_eq!(parsed["when"], json!("2020-01-02T03:04:05.000Z"));
         }
     }
 }

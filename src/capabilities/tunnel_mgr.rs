@@ -31,9 +31,10 @@ impl TunnelMgr {
     }
 
     pub fn shutdown(&self) {
-        let states: Vec<Arc<TunnelState>> = self.tunnels().drain().map(|(_, t)| t).collect();
-        for t in states {
-            t.close_all("host shutdown");
+        let states: Vec<Arc<TunnelState>> =
+            self.tunnels().drain().map(|(_, state)| state).collect();
+        for state in states {
+            state.close_all("host shutdown");
         }
     }
 
@@ -76,7 +77,7 @@ impl TunnelMgr {
             }
             return Ok(Arc::clone(existing));
         }
-        let t = Arc::new(TunnelState {
+        let tunnel = Arc::new(TunnelState {
             id: tunnel_id.to_string(),
             local_port: port,
             local_host: display,
@@ -85,9 +86,9 @@ impl TunnelMgr {
             done: CancellationToken::new(),
             inner: Mutex::new(StateInner::default()),
         });
-        tunnels.insert(tunnel_id.to_string(), Arc::clone(&t));
+        tunnels.insert(tunnel_id.to_string(), Arc::clone(&tunnel));
         drop(tunnels);
-        Ok(t)
+        Ok(tunnel)
     }
 
     pub fn get(&self, tunnel_id: &str) -> Option<Arc<TunnelState>> {
@@ -97,8 +98,8 @@ impl TunnelMgr {
     pub fn close_tunnel(&self, tunnel_id: &str, reason: &str) -> bool {
         let removed = self.tunnels().remove(tunnel_id);
         match removed {
-            Some(t) => {
-                t.close_all(reason);
+            Some(tunnel) => {
+                tunnel.close_all(reason);
                 true
             }
             None => false,
@@ -113,17 +114,17 @@ impl TunnelMgr {
         data_b64: &str,
         reason: &str,
     ) {
-        let Some(t) = self.get(tunnel_id) else {
+        let Some(tunnel) = self.get(tunnel_id) else {
             return;
         };
         if stream_id.is_empty() {
             return;
         }
         match kind {
-            "tunnel.stream_open" => t.enqueue(stream_id, Frame::StreamOpen),
+            "tunnel.stream_open" => tunnel.enqueue(stream_id, Frame::StreamOpen),
             "tunnel.data" => {
                 let payload = match base64::engine::general_purpose::STANDARD.decode(data_b64) {
-                    Ok(p) => p,
+                    Ok(bytes) => bytes,
                     Err(err) => {
                         tracing::info!(
                             "tunnel data bad base64 tunnel={tunnel_id} stream={stream_id}: {err}"
@@ -143,10 +144,10 @@ impl TunnelMgr {
                             .send_tunnel_stream_close(&tid, &sid, "frame too large")
                             .await;
                     });
-                    t.enqueue(stream_id, Frame::StreamClose("frame too large".to_string()));
+                    tunnel.enqueue(stream_id, Frame::StreamClose("frame too large".to_string()));
                     return;
                 }
-                t.enqueue(stream_id, Frame::Data(payload));
+                tunnel.enqueue(stream_id, Frame::Data(payload));
             }
             "tunnel.stream_close" => {
                 let reason = if reason.is_empty() {
@@ -154,7 +155,7 @@ impl TunnelMgr {
                 } else {
                     reason
                 };
-                t.enqueue(stream_id, Frame::StreamClose(reason.to_string()));
+                tunnel.enqueue(stream_id, Frame::StreamClose(reason.to_string()));
             }
             _ => {}
         }

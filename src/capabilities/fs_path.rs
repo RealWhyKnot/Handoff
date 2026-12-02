@@ -1,39 +1,44 @@
 use super::fs::err;
 use crate::dispatch::HandlerError;
 
-fn is_slash(b: u8) -> bool {
-    b == b'/' || b == b'\\'
+fn is_slash(byte: u8) -> bool {
+    byte == b'/' || byte == b'\\'
 }
 
-pub(crate) fn volume_len(p: &str) -> usize {
-    let b = p.as_bytes();
-    let l = b.len();
-    if l < 2 {
+pub(crate) fn volume_len(path: &str) -> usize {
+    let bytes = path.as_bytes();
+    let len = bytes.len();
+    if len < 2 {
         return 0;
     }
-    if b[1] == b':' && b[0].is_ascii_alphabetic() {
+    if bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return 2;
     }
-    if l >= 5 && is_slash(b[0]) && is_slash(b[1]) && !is_slash(b[2]) && b[2] != b'.' {
-        let mut n = 3;
-        while n < l - 1 {
-            if is_slash(b[n]) {
-                n += 1;
-                if !is_slash(b[n]) {
-                    if b[n] == b'.' {
+    if len >= 5
+        && is_slash(bytes[0])
+        && is_slash(bytes[1])
+        && !is_slash(bytes[2])
+        && bytes[2] != b'.'
+    {
+        let mut index = 3;
+        while index < len - 1 {
+            if is_slash(bytes[index]) {
+                index += 1;
+                if !is_slash(bytes[index]) {
+                    if bytes[index] == b'.' {
                         break;
                     }
-                    while n < l {
-                        if is_slash(b[n]) {
+                    while index < len {
+                        if is_slash(bytes[index]) {
                             break;
                         }
-                        n += 1;
+                        index += 1;
                     }
-                    return n;
+                    return index;
                 }
                 break;
             }
-            n += 1;
+            index += 1;
         }
     }
     0
@@ -47,8 +52,8 @@ pub(crate) fn go_clean(original: &str) -> String {
     let vol = &original[..vol_len];
     let path = &original[vol_len..];
     if path.is_empty() {
-        let b = original.as_bytes();
-        if vol_len > 1 && is_slash(b[0]) && is_slash(b[1]) {
+        let bytes = original.as_bytes();
+        if vol_len > 1 && is_slash(bytes[0]) && is_slash(bytes[1]) {
             return original.replace('/', "\\");
         }
         return format!("{original}.");
@@ -59,7 +64,7 @@ pub(crate) fn go_clean(original: &str) -> String {
         match el {
             "" | "." => {}
             ".." => {
-                if parts.last().is_some_and(|l| *l != "..") {
+                if parts.last().is_some_and(|last| *last != "..") {
                     parts.pop();
                 } else if !rooted {
                     parts.push("..");
@@ -106,13 +111,17 @@ pub(crate) fn local_path(kind: &str, raw: &str) -> Result<String, HandlerError> 
     if raw.is_empty() {
         return Err(err(format!("{kind}: 'path' is required")));
     }
-    let b = raw.as_bytes();
-    if b.len() >= 2 && is_slash(b[0]) && is_slash(b[1]) {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && is_slash(bytes[0]) && is_slash(bytes[1]) {
         return Err(err(format!(
             "{kind}: network and device paths are not allowed"
         )));
     }
-    if !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && is_slash(b[2])) {
+    if !(bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && is_slash(bytes[2]))
+    {
         return Err(err(format!(
             "{kind}: path must be absolute, like C:\\folder"
         )));
@@ -124,7 +133,7 @@ pub(crate) fn local_path(kind: &str, raw: &str) -> Result<String, HandlerError> 
             "{kind}: ':' is only allowed after the drive letter"
         )));
     }
-    if let Some(dev) = rest.split('\\').find(|s| is_device_name(s)) {
+    if let Some(dev) = rest.split('\\').find(|segment| is_device_name(segment)) {
         return Err(err(format!("{kind}: {dev} is a reserved device name")));
     }
     Ok(path)
@@ -134,35 +143,44 @@ pub(crate) fn go_base(path: &str) -> String {
     if path.is_empty() {
         return ".".to_string();
     }
-    let mut p = path;
-    while p.as_bytes().last().is_some_and(|b| is_slash(*b)) {
-        p = &p[..p.len() - 1];
+    let mut trimmed = path;
+    while trimmed
+        .as_bytes()
+        .last()
+        .is_some_and(|byte| is_slash(*byte))
+    {
+        trimmed = &trimmed[..trimmed.len() - 1];
     }
-    p = &p[volume_len(p)..];
-    if let Some(i) = p.rfind(['/', '\\']) {
-        p = &p[i + 1..];
+    trimmed = &trimmed[volume_len(trimmed)..];
+    if let Some(index) = trimmed.rfind(['/', '\\']) {
+        trimmed = &trimmed[index + 1..];
     }
-    if p.is_empty() {
+    if trimmed.is_empty() {
         return "\\".to_string();
     }
-    p.to_string()
+    trimmed.to_string()
 }
 
 pub(super) fn os_basename(name: &str) -> String {
-    let mut n = name;
-    while n.len() > 1 && n.as_bytes().last().is_some_and(|b| is_slash(*b)) {
-        n = &n[..n.len() - 1];
+    let mut trimmed = name;
+    while trimmed.len() > 1
+        && trimmed
+            .as_bytes()
+            .last()
+            .is_some_and(|byte| is_slash(*byte))
+    {
+        trimmed = &trimmed[..trimmed.len() - 1];
     }
-    let b = n.as_bytes();
-    if b.len() == 2 && b[1] == b':' {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[1] == b':' {
         return ".".to_string();
     }
-    if b.len() > 2 && b[1] == b':' {
-        n = &n[2..];
+    if bytes.len() > 2 && bytes[1] == b':' {
+        trimmed = &trimmed[2..];
     }
-    match n.rfind(['/', '\\']) {
-        Some(i) => n[i + 1..].to_string(),
-        None => n.to_string(),
+    match trimmed.rfind(['/', '\\']) {
+        Some(index) => trimmed[index + 1..].to_string(),
+        None => trimmed.to_string(),
     }
 }
 

@@ -7,14 +7,17 @@ use super::consent::require_risk_consent;
 use super::pwsh::ps_single_quote;
 use super::pwsh_out::run_pwsh_json;
 
-const LIST_TEMPLATE: &str = r"
+const LIST_TEMPLATE: &str = concat!(
+    r"
 $name = @@NAME@@
 $procs = Get-CimInstance Win32_Process
 if ($name) {
     $pattern = '*' + [WildcardPattern]::Escape($name) + '*'
     $procs = $procs | Where-Object { $_.Name -like $pattern }
 }
-$procs = $procs | Select-Object ProcessId,Name,@@COLUMNS@@@{n='WorkingSetMB';e={[math]::Round($_.WorkingSetSize/1MB,1)}},CreationDate
+",
+    r"$procs = $procs | Select-Object ProcessId,Name,@@COLUMNS@@",
+    r"@{n='WorkingSetMB';e={[math]::Round($_.WorkingSetSize/1MB,1)}},CreationDate
 $procs = switch (@@SORT@@) {
     'memory' { $procs | Sort-Object WorkingSetMB -Descending }
     'pid' { $procs | Sort-Object ProcessId }
@@ -22,9 +25,11 @@ $procs = switch (@@SORT@@) {
     default { $procs | Sort-Object Name, ProcessId }
 }
 ConvertTo-Json -InputObject @($procs | Select-Object -First @@LIMIT@@) -Compress -Depth 4
-";
+",
+);
 
-const SVC_LIST_TEMPLATE: &str = r"
+const SVC_LIST_TEMPLATE: &str = concat!(
+    r"
 $name = @@NAME@@
 $state = @@STATE@@
 $startType = @@START_TYPE@@
@@ -39,8 +44,11 @@ if ($state -ne 'all') {
 if ($startType -ne 'all') {
     $svc = $svc | Where-Object { [string]$_.StartType -eq $startType }
 }
-ConvertTo-Json -InputObject @($svc | Select-Object Name,DisplayName,@{n='Status';e={[string]$_.Status}},@{n='StartType';e={[string]$_.StartType}}) -Compress
-";
+",
+    r"ConvertTo-Json -InputObject @($svc | Select-Object Name,DisplayName,",
+    r"@{n='Status';e={[string]$_.Status}},@{n='StartType';e={[string]$_.StartType}}) -Compress
+",
+);
 
 const KILL_TEMPLATE: &str = r"
 $targetPid = @@PID@@
@@ -56,14 +64,18 @@ Stop-Process -Id $targetPid -Force -ErrorAction Stop
 } | ConvertTo-Json -Compress
 ";
 
-const FIND_TEMPLATE: &str = r"
+const FIND_TEMPLATE: &str = concat!(
+    r"
 $q = [regex]::Escape([string]@@QUERY@@)
 Get-CimInstance Win32_Process | Where-Object {
     $_.Name -match $q -or $_.ExecutablePath -match $q -or $_.CommandLine -match $q
-} | Select-Object ProcessId,Name,ExecutablePath,CommandLine,ParentProcessId,SessionId,@{n='WorkingSetMB';e={[math]::Round($_.WorkingSetSize/1MB,1)}} |
+",
+    r"} | Select-Object ProcessId,Name,ExecutablePath,CommandLine,ParentProcessId,SessionId,",
+    r"@{n='WorkingSetMB';e={[math]::Round($_.WorkingSetSize/1MB,1)}} |
     Select-Object -First @@MAX@@ |
     ConvertTo-Json -Compress -Depth 4
-";
+",
+);
 
 const CONTROL_TEMPLATE: &str = r"
 $name = @@NAME@@
@@ -84,7 +96,8 @@ $after = Get-Service -Name $name -ErrorAction Stop
 } | ConvertTo-Json -Compress
 ";
 
-const STATUS_TEMPLATE: &str = r#"
+const STATUS_TEMPLATE: &str = concat!(
+    r#"
 $names = @(@@NAMES@@)
 $single = $names.Count -eq 1
 $rows = @(foreach ($name in $names) {
@@ -97,7 +110,9 @@ $rows = @(foreach ($name in $names) {
         [ordered]@{ name = $name; found = $false }
         continue
     }
-    $cim = Get-CimInstance Win32_Service -Filter ("Name='" + $svc.Name.Replace("'","''") + "'") -ErrorAction SilentlyContinue
+    "#,
+    r#"$cim = Get-CimInstance Win32_Service -Filter "#,
+    r#"("Name='" + $svc.Name.Replace("'","''") + "'") -ErrorAction SilentlyContinue
     [ordered]@{
         name         = [string]$svc.Name
         found        = $true
@@ -111,8 +126,11 @@ $rows = @(foreach ($name in $names) {
         description  = if ($cim) { [string]$cim.Description } else { $null }
     }
 })
-if ($single) { $rows[0] | ConvertTo-Json -Compress } else { ConvertTo-Json -InputObject $rows -Compress }
-"#;
+"#,
+    r#"if ($single) { $rows[0] | ConvertTo-Json -Compress } "#,
+    r#"else { ConvertTo-Json -InputObject $rows -Compress }
+"#,
+);
 
 pub(super) fn load_specs(json: &str) -> Vec<Spec> {
     serde_json::from_str(json).expect("embedded capability specs are valid JSON")
@@ -120,7 +138,7 @@ pub(super) fn load_specs(json: &str) -> Vec<Spec> {
 
 pub(super) fn string_arg(args: &Args, name: &str, default: &str) -> String {
     match args.get(name) {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(text)) => text.clone(),
         _ => default.to_string(),
     }
 }
@@ -146,19 +164,19 @@ pub(super) fn fill(template: &str, values: &[(&str, &str)]) -> String {
                 }
             }
         }
-        let Some(ch) = rest.chars().next() else {
+        let Some(character) = rest.chars().next() else {
             break;
         };
-        out.push(ch);
-        rest = &rest[ch.len_utf8()..];
+        out.push(character);
+        rest = &rest[character.len_utf8()..];
     }
     out
 }
 
-pub(super) fn go_quote(s: &str) -> String {
+pub(super) fn go_quote(raw: &str) -> String {
     let mut out = String::from("\"");
-    for ch in s.chars() {
-        match ch {
+    for character in raw.chars() {
+        match character {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\u{7}' => out.push_str("\\a"),
@@ -168,26 +186,26 @@ pub(super) fn go_quote(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\u{b}' => out.push_str("\\v"),
-            c if u32::from(c) < 0x20 || u32::from(c) == 0x7f => {
-                let _ = write!(out, "\\x{:02x}", u32::from(c));
+            character if u32::from(character) < 0x20 || u32::from(character) == 0x7f => {
+                let _ = write!(out, "\\x{:02x}", u32::from(character));
             }
-            c if c.is_control() => {
-                if u32::from(c) < 0x10000 {
-                    let _ = write!(out, "\\u{:04x}", u32::from(c));
+            character if character.is_control() => {
+                if u32::from(character) < 0x10000 {
+                    let _ = write!(out, "\\u{:04x}", u32::from(character));
                 } else {
-                    let _ = write!(out, "\\U{:08x}", u32::from(c));
+                    let _ = write!(out, "\\U{:08x}", u32::from(character));
                 }
             }
-            c => out.push(c),
+            character => out.push(character),
         }
     }
     out.push('"');
     out
 }
 
-pub fn register(r: &mut Router) {
+pub fn register(router: &mut Router) {
     for spec in load_specs(include_str!("specs/proc.json")) {
-        let h = match spec.kind.as_str() {
+        let handler_fn = match spec.kind.as_str() {
             "proc.list" => handler(proc_list),
             "svc.list" => handler(svc_list),
             "proc.kill" => handler(proc_kill),
@@ -196,7 +214,7 @@ pub fn register(r: &mut Router) {
             "svc.control" => handler(svc_control),
             other => panic!("proc.json lists an unknown kind {other}"),
         };
-        r.register_spec(spec, h);
+        router.register_spec(spec, handler_fn);
     }
 }
 
@@ -221,7 +239,8 @@ async fn proc_kill(ctx: Ctx, args: Args) -> CapResult {
         &ctx,
         "proc.kill",
         &format!(
-            "Terminates process ID {pid} on this computer. Unsaved work in that process can be lost."
+            "Terminates process ID {pid} on this computer. \
+             Unsaved work in that process can be lost."
         ),
     )
     .await?;
@@ -367,7 +386,8 @@ async fn svc_control(ctx: Ctx, args: Args) -> CapResult {
         &ctx,
         "svc.control",
         &format!(
-            "Runs '{}' against Windows service {}. This can interrupt software or device functionality.",
+            "Runs '{}' against Windows service {}. \
+             This can interrupt software or device functionality.",
             action,
             go_quote(&name)
         ),
@@ -387,14 +407,25 @@ async fn svc_control(ctx: Ctx, args: Args) -> CapResult {
 
 pub fn service_names(raw: &str) -> Result<Vec<String>, HandlerError> {
     let mut names: Vec<String> = Vec::new();
-    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        if part.len() > 256 || part.chars().any(|c| c.is_control() || "*?[]".contains(c)) {
+    for part in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        if part.len() > 256
+            || part
+                .chars()
+                .any(|character| character.is_control() || "*?[]".contains(character))
+        {
             return Err(HandlerError::plain(format!(
                 "svc.status: {} is not a valid service name",
                 go_quote(part)
             )));
         }
-        if !names.iter().any(|n| n.eq_ignore_ascii_case(part)) {
+        if !names
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(part))
+        {
             names.push(part.to_string());
         }
     }
@@ -412,7 +443,7 @@ pub fn service_names(raw: &str) -> Result<Vec<String>, HandlerError> {
 pub fn status_script(args: &Args) -> Result<String, HandlerError> {
     let names = service_names(&string_arg(args, "name", ""))?
         .iter()
-        .map(|n| ps_single_quote(n))
+        .map(|name| ps_single_quote(name))
         .collect::<Vec<_>>()
         .join(",");
     Ok(fill(STATUS_TEMPLATE, &[("@@NAMES@@", &names)]))
@@ -434,17 +465,17 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn args(v: Value) -> Args {
-        serde_json::from_value(v).unwrap_or_default()
+    fn args(value: Value) -> Args {
+        serde_json::from_value(value).unwrap_or_default()
     }
 
     fn counting_prompt(allow: bool) -> (Prompt, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&calls);
+        let counter = Arc::clone(&calls);
         let prompt: Prompt = Arc::new(move |_, _| {
-            let c = Arc::clone(&c);
+            let counter = Arc::clone(&counter);
             Box::pin(async move {
-                c.fetch_add(1, Ordering::SeqCst);
+                counter.fetch_add(1, Ordering::SeqCst);
                 Ok(if allow {
                     crate::consent::Answer::ForGrant
                 } else {
@@ -457,10 +488,10 @@ mod tests {
 
     #[test]
     fn registers_the_proc_and_service_kinds() {
-        let mut r = Router::new();
-        register(&mut r);
+        let mut router = Router::new();
+        register(&mut router);
         assert_eq!(
-            r.kinds(),
+            router.kinds(),
             vec![
                 "proc.find",
                 "proc.kill",
@@ -470,9 +501,9 @@ mod tests {
                 "svc.status"
             ]
         );
-        assert!(r.spec_for("proc.kill").unwrap().risky);
-        assert!(r.spec_for("svc.control").unwrap().risky);
-        assert!(!r.spec_for("svc.status").unwrap().risky);
+        assert!(router.spec_for("proc.kill").unwrap().risky);
+        assert!(router.spec_for("svc.control").unwrap().risky);
+        assert!(!router.spec_for("svc.status").unwrap().risky);
     }
 
     #[test]
@@ -567,7 +598,7 @@ mod tests {
             assert!(status_script(&args(json!({"name": bad}))).is_err(), "{bad}");
         }
         let many = (0..33)
-            .map(|n| format!("s{n}"))
+            .map(|index| format!("s{index}"))
             .collect::<Vec<_>>()
             .join(",");
         assert!(status_script(&args(json!({"name": many}))).is_err());
@@ -638,9 +669,9 @@ mod tests {
     async fn proc_kill_refuses_the_current_process_before_consent() {
         let (prompt, calls) = counting_prompt(true);
         let _guard = SessionGuard::with_prompt(prompt);
-        let mut r = Router::new();
-        register(&mut r);
-        let out = r
+        let mut router = Router::new();
+        register(&mut router);
+        let out = router
             .dispatch(
                 Ctx::default(),
                 "proc.kill",
@@ -660,14 +691,14 @@ mod tests {
     async fn proc_kill_and_svc_control_stop_at_a_declined_prompt() {
         let (prompt, calls) = counting_prompt(false);
         let _guard = SessionGuard::with_prompt(prompt);
-        let mut r = Router::new();
-        register(&mut r);
-        let out = r
+        let mut router = Router::new();
+        register(&mut router);
+        let out = router
             .dispatch(Ctx::default(), "proc.kill", args(json!({"pid": 4_000_000})))
             .await;
         assert!(!out.ok);
         assert_eq!(out.error, "the host declined this request");
-        let out = r
+        let out = router
             .dispatch(
                 Ctx::default(),
                 "svc.control",
