@@ -72,6 +72,7 @@ unreachable_pub = "deny"
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
+min_ident_chars = "deny"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 dbg_macro = "deny"

@@ -1,6 +1,8 @@
 allow-unwrap-in-tests = true
+allowed-idents-below-min-chars = []
 avoid-breaking-exported-api = false
 max-fn-params-bools = 1
+min-ident-chars-threshold = 1
 disallowed-macros = [
     { path = "log::trace", reason = "log through tracing" },
     { path = "log::debug", reason = "log through tracing" },
