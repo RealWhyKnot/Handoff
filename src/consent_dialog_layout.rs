@@ -12,6 +12,7 @@ use super::dialog_proc::Child;
 use super::dialog_proc::Role;
 use super::dialog_proc::label;
 use super::{Request, countdown_text, prompt_parts};
+use crate::ui_tokens::{self, BODY_FONT, HEADING_FONT, MONO_FONT};
 use std::time::Duration;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
@@ -85,21 +86,26 @@ impl Fonts {
             pixels_per_inch.max(1)
         };
         let dpi = dpi.unwrap_or(system).max(1);
-        let points = |pt: i32| -((pt * dpi * 2 + 72) / 144);
         let mut body_lf = metrics.lfMessageFont;
         if body_lf.lfHeight == 0 {
-            body_lf.lfHeight = points(9);
+            body_lf.lfHeight = ui_tokens::pt_to_lf_height(BODY_FONT.pt, dpi);
         } else {
             body_lf.lfHeight = body_lf.lfHeight * dpi / system;
         }
         let mut big_lf = body_lf;
-        big_lf.lfHeight = points(12);
+        big_lf.lfHeight = ui_tokens::pt_to_lf_height(HEADING_FONT.pt, dpi);
         let mut mono_lf = LOGFONTW {
-            lfHeight: points(9),
+            lfHeight: ui_tokens::pt_to_lf_height(MONO_FONT.pt, dpi),
             ..Default::default()
         };
-        for (index, code_unit) in "Consolas".encode_utf16().enumerate() {
-            mono_lf.lfFaceName[index] = code_unit;
+        if let Some(face) = MONO_FONT.face {
+            for (index, code_unit) in face
+                .encode_utf16()
+                .take(mono_lf.lfFaceName.len() - 1)
+                .enumerate()
+            {
+                mono_lf.lfFaceName[index] = code_unit;
+            }
         }
         // SAFETY: each LOGFONTW is a live local for the length of its call.
         unsafe {
@@ -113,7 +119,7 @@ impl Fonts {
     }
 
     pub(super) fn px(&self, value: i32) -> i32 {
-        (value * self.dpi + 48) / 96
+        ui_tokens::scale_px(value, self.dpi)
     }
 }
 

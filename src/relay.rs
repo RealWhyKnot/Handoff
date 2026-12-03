@@ -18,6 +18,8 @@ pub const PENDING_RESULTS_CAP: usize = 32;
 pub const PRESENCE_KIND: &str = "control.presence";
 pub const UNREADABLE_FRAME: &str = "This computer couldn't read that request, so it didn't run it.";
 pub const UNREADABLE_NO_KIND: &str = "The request didn't say which command to run, so nothing ran.";
+const MINT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MINT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MintResponse {
@@ -31,10 +33,26 @@ pub struct MintResponse {
     pub created_ts: i64,
 }
 
-pub async fn mint(base_url: &str) -> Result<MintResponse, String> {
+fn mint_client(connect_timeout: Duration, timeout: Duration) -> Result<reqwest::Client, String> {
     util::install_crypto_provider();
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .build()
+        .map_err(|err| format!("build the HTTP client: {err}"))
+}
+
+pub async fn mint(base_url: &str) -> Result<MintResponse, String> {
+    mint_with_timeout(base_url, MINT_CONNECT_TIMEOUT, MINT_TIMEOUT).await
+}
+
+async fn mint_with_timeout(
+    base_url: &str,
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> Result<MintResponse, String> {
     let url = format!("{}/api/sessions", base_url.trim_end_matches('/'));
-    let resp = reqwest::Client::new()
+    let resp = mint_client(connect_timeout, timeout)?
         .post(&url)
         .send()
         .await
@@ -662,5 +680,55 @@ mod tests {
         assert_eq!(salvage_id(r#"{"kind":"x""#), None);
         assert_eq!(salvage_id(r#"{"id":5}"#), None);
         assert_eq!(salvage_id("not json"), None);
+    }
+
+    #[tokio::test]
+    async fn mint_succeeds_against_local_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let TestServer { url, listener } = server().await;
+        let accepting = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tcp.read(&mut buf).await.unwrap();
+            let body = concat!(
+                r#"{"write_token":"wt","view_token":"vt","#,
+                r#""view_url":"https://x/v/vt","created_ts":1}"#,
+            );
+            let resp = format!(
+                concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n",
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ),
+                body.len(),
+                body
+            );
+            tcp.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let minted = within(mint(&url)).await.unwrap();
+        assert_eq!(minted.write_token, "wt");
+        assert_eq!(minted.view_token, "vt");
+        assert_eq!(minted.view_url, "https://x/v/vt");
+        assert_eq!(minted.created_ts, 1);
+        accepting.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mint_times_out_when_relay_stalls() {
+        let TestServer { url, listener } = server().await;
+        let stalling = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(tcp);
+        });
+        let err = within(mint_with_timeout(
+            &url,
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+        ))
+        .await
+        .unwrap_err();
+        assert!(err.contains("Post "), "{err}");
+        stalling.abort();
     }
 }

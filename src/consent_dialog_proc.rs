@@ -1,6 +1,4 @@
 use super::countdown_text;
-use super::dialog::BAND;
-use super::dialog::BLUE;
 use super::dialog::DC_HASDEFID;
 use super::dialog::DM_GETDEFID;
 use super::dialog::EDIT_SUBCLASS;
@@ -12,9 +10,9 @@ use super::dialog::ID_ONCE;
 use super::dialog::SS_EDITCONTROL;
 use super::dialog::SS_NOPREFIX;
 use super::dialog::TIMER;
-use super::dialog::WHITE;
 use super::dialog_layout::crlf;
 use super::dialog_layout::rect;
+use crate::ui_tokens::{BAND_BACKGROUND, HEADING_TEXT, SURFACE_BACKGROUND};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -274,16 +272,16 @@ pub(super) unsafe extern "system" fn proc_(
             unsafe {
                 match role {
                     Role::Footer => {
-                        SetBkColor(dc, BAND);
+                        SetBkColor(dc, BAND_BACKGROUND);
                         LRESULT(st.band.0.expose_provenance().cast_signed())
                     }
                     Role::Big => {
-                        SetTextColor(dc, BLUE);
-                        SetBkColor(dc, WHITE);
+                        SetTextColor(dc, HEADING_TEXT);
+                        SetBkColor(dc, SURFACE_BACKGROUND);
                         LRESULT(st.white.0.expose_provenance().cast_signed())
                     }
                     Role::Plain => {
-                        SetBkColor(dc, WHITE);
+                        SetBkColor(dc, SURFACE_BACKGROUND);
                         LRESULT(st.white.0.expose_provenance().cast_signed())
                     }
                 }

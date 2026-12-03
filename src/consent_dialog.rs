@@ -8,7 +8,7 @@ use super::dialog_proc::proc_;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DestroyWindow, DispatchMessageW, EnumThreadWindows,
@@ -44,10 +44,7 @@ pub(super) const DC_HASDEFID: isize = 0x534B;
 pub(super) const TIMER: usize = 7;
 pub(super) const EDIT_SUBCLASS: usize = 1;
 
-pub(super) const WHITE: COLORREF = COLORREF(0x00FF_FFFF);
-pub(super) const BAND: COLORREF = COLORREF(0x00F0_F0F0);
-const LINE: COLORREF = COLORREF(0x00DF_DFDF);
-pub(super) const BLUE: COLORREF = COLORREF(0x0099_3300);
+use crate::ui_tokens::{BAND_BACKGROUND, DIVIDER_LINE, SURFACE_BACKGROUND};
 
 pub struct Options {
     pub steal_focus: bool,
@@ -95,9 +92,9 @@ fn initial_state(layout_result: Layout, fonts: &Fonts, options: &Options) -> *mu
     // SAFETY: CreateSolidBrush takes a colour only; State's Drop deletes the brushes.
     let (white, band, line) = unsafe {
         (
-            CreateSolidBrush(WHITE),
-            CreateSolidBrush(BAND),
-            CreateSolidBrush(LINE),
+            CreateSolidBrush(SURFACE_BACKGROUND),
+            CreateSolidBrush(BAND_BACKGROUND),
+            CreateSolidBrush(DIVIDER_LINE),
         )
     };
     Box::into_raw(Box::new(State {

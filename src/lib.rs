@@ -16,6 +16,8 @@ mod relay_conn;
 mod relay_proto;
 pub mod stayawake;
 pub mod supportlog;
+#[cfg(windows)]
+pub mod ui_tokens;
 pub mod update_dialog;
 pub mod update_prompt;
 pub mod update_state;
