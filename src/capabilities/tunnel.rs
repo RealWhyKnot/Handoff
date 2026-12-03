@@ -27,51 +27,51 @@ use crate::relay::Bridge;
 pub const FRAME_KINDS: [&str; 3] = ["tunnel.stream_open", "tunnel.data", "tunnel.stream_close"];
 
 pub trait TunnelBridge: Send + Sync {
-    fn send_tunnel_data<'a>(
-        &'a self,
-        tunnel_id: &'a str,
-        stream_id: &'a str,
-        data: &'a [u8],
-    ) -> BoxFuture<'a, Result<(), String>>;
-    fn send_tunnel_stream_close<'a>(
-        &'a self,
-        tunnel_id: &'a str,
-        stream_id: &'a str,
-        reason: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
-    fn send_tunnel_close<'a>(
-        &'a self,
-        tunnel_id: &'a str,
-        reason: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
+    fn send_tunnel_data<'call>(
+        &'call self,
+        tunnel_id: &'call str,
+        stream_id: &'call str,
+        data: &'call [u8],
+    ) -> BoxFuture<'call, Result<(), String>>;
+    fn send_tunnel_stream_close<'call>(
+        &'call self,
+        tunnel_id: &'call str,
+        stream_id: &'call str,
+        reason: &'call str,
+    ) -> BoxFuture<'call, Result<(), String>>;
+    fn send_tunnel_close<'call>(
+        &'call self,
+        tunnel_id: &'call str,
+        reason: &'call str,
+    ) -> BoxFuture<'call, Result<(), String>>;
 }
 
 impl TunnelBridge for Bridge {
-    fn send_tunnel_data<'a>(
-        &'a self,
-        tunnel_id: &'a str,
-        stream_id: &'a str,
-        data: &'a [u8],
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn send_tunnel_data<'call>(
+        &'call self,
+        tunnel_id: &'call str,
+        stream_id: &'call str,
+        data: &'call [u8],
+    ) -> BoxFuture<'call, Result<(), String>> {
         Box::pin(Bridge::send_tunnel_data(self, tunnel_id, stream_id, data))
     }
 
-    fn send_tunnel_stream_close<'a>(
-        &'a self,
-        tunnel_id: &'a str,
-        stream_id: &'a str,
-        reason: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn send_tunnel_stream_close<'call>(
+        &'call self,
+        tunnel_id: &'call str,
+        stream_id: &'call str,
+        reason: &'call str,
+    ) -> BoxFuture<'call, Result<(), String>> {
         Box::pin(Bridge::send_tunnel_stream_close(
             self, tunnel_id, stream_id, reason,
         ))
     }
 
-    fn send_tunnel_close<'a>(
-        &'a self,
-        tunnel_id: &'a str,
-        reason: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn send_tunnel_close<'call>(
+        &'call self,
+        tunnel_id: &'call str,
+        reason: &'call str,
+    ) -> BoxFuture<'call, Result<(), String>> {
         Box::pin(Bridge::send_tunnel_close(self, tunnel_id, reason))
     }
 }
@@ -79,29 +79,29 @@ impl TunnelBridge for Bridge {
 struct NoBridge;
 
 impl TunnelBridge for NoBridge {
-    fn send_tunnel_data<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-        _: &'a [u8],
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn send_tunnel_data<'call>(
+        &'call self,
+        _: &'call str,
+        _: &'call str,
+        _: &'call [u8],
+    ) -> BoxFuture<'call, Result<(), String>> {
         Box::pin(async { Err("bridge is closed".to_string()) })
     }
 
-    fn send_tunnel_stream_close<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn send_tunnel_stream_close<'call>(
+        &'call self,
+        _: &'call str,
+        _: &'call str,
+        _: &'call str,
+    ) -> BoxFuture<'call, Result<(), String>> {
         Box::pin(async { Err("bridge is closed".to_string()) })
     }
 
-    fn send_tunnel_close<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn send_tunnel_close<'call>(
+        &'call self,
+        _: &'call str,
+        _: &'call str,
+    ) -> BoxFuture<'call, Result<(), String>> {
         Box::pin(async { Err("bridge is closed".to_string()) })
     }
 }
@@ -241,12 +241,12 @@ mod tests {
     }
 
     impl TunnelBridge for FakeBridge {
-        fn send_tunnel_data<'a>(
-            &'a self,
-            tunnel_id: &'a str,
-            stream_id: &'a str,
-            data: &'a [u8],
-        ) -> BoxFuture<'a, Result<(), String>> {
+        fn send_tunnel_data<'call>(
+            &'call self,
+            tunnel_id: &'call str,
+            stream_id: &'call str,
+            data: &'call [u8],
+        ) -> BoxFuture<'call, Result<(), String>> {
             self.data.lock().unwrap().push((
                 tunnel_id.to_string(),
                 stream_id.to_string(),
@@ -255,12 +255,12 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
 
-        fn send_tunnel_stream_close<'a>(
-            &'a self,
-            tunnel_id: &'a str,
-            stream_id: &'a str,
-            reason: &'a str,
-        ) -> BoxFuture<'a, Result<(), String>> {
+        fn send_tunnel_stream_close<'call>(
+            &'call self,
+            tunnel_id: &'call str,
+            stream_id: &'call str,
+            reason: &'call str,
+        ) -> BoxFuture<'call, Result<(), String>> {
             self.closes
                 .lock()
                 .unwrap()
@@ -268,11 +268,11 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
 
-        fn send_tunnel_close<'a>(
-            &'a self,
-            tunnel_id: &'a str,
-            reason: &'a str,
-        ) -> BoxFuture<'a, Result<(), String>> {
+        fn send_tunnel_close<'call>(
+            &'call self,
+            tunnel_id: &'call str,
+            reason: &'call str,
+        ) -> BoxFuture<'call, Result<(), String>> {
             self.closes
                 .lock()
                 .unwrap()

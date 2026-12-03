@@ -16,11 +16,11 @@ pub enum ParamType {
     BytesBase64,
 }
 
-fn is_default<T: Default + PartialEq>(value: &T) -> bool {
-    *value == T::default()
+fn is_default<Val: Default + PartialEq>(value: &Val) -> bool {
+    *value == Val::default()
 }
 
-fn is_empty_vec<T>(items: &[T]) -> bool {
+fn is_empty_vec<Item>(items: &[Item]) -> bool {
     items.is_empty()
 }
 

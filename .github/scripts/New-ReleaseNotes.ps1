@@ -59,7 +59,7 @@ foreach ($name in @('links', 'install', 'uninstall', 'what-you-need-to-do')) {
     $path = Join-Path $TemplateDir "$name.md"
     if (-not (Test-Path -LiteralPath $path)) { throw "Release template missing: $path" }
     $section = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $path).Path).Trim()
-    foreach ($k in $tokens.Keys) { $section = $section.Replace($k, [string]$tokens[$k]) }
+    foreach ($token in $tokens.Keys) { $section = $section.Replace($token, [string]$tokens[$token]) }
     $null = $sb.AppendLine($section)
     $null = $sb.AppendLine()
 }

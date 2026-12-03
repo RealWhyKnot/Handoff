@@ -285,16 +285,16 @@ pub async fn stage_verified_download_for_channel(
     .await
 }
 
-async fn save_verified<S, C, E>(
-    body: S,
+async fn save_verified<BodyStream, Chunk, Err>(
+    body: BodyStream,
     expected: &str,
     dst: &Path,
     idle: Duration,
 ) -> Result<(), String>
 where
-    S: Stream<Item = Result<C, E>>,
-    C: AsRef<[u8]>,
-    E: std::fmt::Display,
+    BodyStream: Stream<Item = Result<Chunk, Err>>,
+    Chunk: AsRef<[u8]>,
+    Err: std::fmt::Display,
 {
     let mut body = std::pin::pin!(body);
     let mut file =

@@ -385,7 +385,7 @@ struct FileConfig {
     keep_awake: Option<bool>,
 }
 
-pub type Env<'a> = &'a dyn Fn(&str) -> String;
+pub type Env<'lookup> = &'lookup dyn Fn(&str) -> String;
 
 fn trimmed_first(values: &[&str]) -> String {
     util::first_non_empty(values)

@@ -17,9 +17,9 @@ const PROGRESS_STOPPED: &str =
     "\nLive output stopped at 1 MB. The full output arrives with the result.\n";
 
 pub(super) fn progress_forwarder(bridge: Bridge, id: String) -> (Progress, JoinHandle<()>) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = mpsc::channel::<String>(2048);
     let progress: Progress = Arc::new(move |text| {
-        let _ = tx.send(text);
+        let _ = tx.try_send(text);
     });
     let task = tokio::spawn(async move {
         let mut sent = 0usize;

@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn parse_version_cases() {
-        type Case<'a> = (&'a str, Option<([u64; 4], &'a str)>);
+        type Case<'input> = (&'input str, Option<([u64; 4], &'input str)>);
         let cases: [Case; 8] = [
             ("2026.8.18.0", Some(([2026, 8, 18, 0], ""))),
             ("v2026.8.18.0", Some(([2026, 8, 18, 0], ""))),

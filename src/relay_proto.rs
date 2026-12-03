@@ -39,9 +39,9 @@ impl Command {
 }
 
 #[derive(Serialize)]
-struct TelemetryEvent<'a> {
+struct TelemetryEvent<'kind> {
     ts: i64,
-    kind: &'a str,
+    kind: &'kind str,
     payload: Value,
 }
 

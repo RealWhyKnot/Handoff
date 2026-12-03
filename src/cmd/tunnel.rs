@@ -396,9 +396,11 @@ mod tests {
 
     type ServerWs = WebSocketStream<TcpStream>;
 
-    async fn ws_server<F, Fut>(handler: F) -> (String, Arc<AtomicU64>, tokio::task::JoinHandle<()>)
+    async fn ws_server<Handler, Fut>(
+        handler: Handler,
+    ) -> (String, Arc<AtomicU64>, tokio::task::JoinHandle<()>)
     where
-        F: Fn(u64, ServerWs) -> Fut + Send + Sync + 'static,
+        Handler: Fn(u64, ServerWs) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

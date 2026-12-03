@@ -55,8 +55,8 @@ pub struct Ledger {
     notify: Notify,
 }
 
-struct AskGuard<'a> {
-    ledger: &'a Ledger,
+struct AskGuard<'ledger> {
+    ledger: &'ledger Ledger,
     category: Category,
     armed: bool,
 }

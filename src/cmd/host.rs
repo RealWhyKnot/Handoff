@@ -62,7 +62,7 @@ pub struct Board {
     presence_gen: AtomicU64,
 }
 
-fn guard<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn guard<State>(mutex: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

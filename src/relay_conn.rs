@@ -48,7 +48,7 @@ impl Writer {
 
 pub(super) struct Conn {
     pub(super) sink: tokio::sync::Mutex<Writer>,
-    pub(super) rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Incoming>>,
+    pub(super) rx: tokio::sync::Mutex<mpsc::Receiver<Incoming>>,
     pub(super) stale: AtomicBool,
     reader: AbortHandle,
     keepalive: Mutex<Option<JoinHandle<()>>>,
@@ -123,7 +123,7 @@ pub(super) async fn dial_conn(
     };
 
     let (sink, source) = stream.split();
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(256);
     let (pong_tx, pong_rx) = watch::channel(0u64);
     let reader = tokio::spawn(read_loop(source, tx, pong_tx, unzip));
 
@@ -144,14 +144,14 @@ pub(super) async fn dial_conn(
 
 async fn read_loop(
     mut source: WsSource,
-    tx: mpsc::UnboundedSender<Incoming>,
+    tx: mpsc::Sender<Incoming>,
     pongs: watch::Sender<u64>,
     mut unzip: Option<Unpacker>,
 ) {
     while let Some(item) = source.next().await {
         match item {
             Ok(Message::Text(text)) => {
-                if tx.send(Incoming::Text(text.to_string())).is_err() {
+                if tx.send(Incoming::Text(text.to_string())).await.is_err() {
                     return;
                 }
             }
@@ -167,12 +167,14 @@ async fn read_loop(
                     });
                 match text {
                     Ok(text) => {
-                        if tx.send(Incoming::Text(text)).is_err() {
+                        if tx.send(Incoming::Text(text)).await.is_err() {
                             return;
                         }
                     }
                     Err(err) => {
-                        let _ = tx.send(Incoming::Failed(format!("bad compressed frame: {err}")));
+                        let _ = tx
+                            .send(Incoming::Failed(format!("bad compressed frame: {err}")))
+                            .await;
                         return;
                     }
                 }
@@ -182,17 +184,17 @@ async fn read_loop(
             }
             Ok(Message::Close(frame)) => {
                 let info = frame.map(|closed| (u16::from(closed.code), closed.reason.to_string()));
-                let _ = tx.send(Incoming::Closed(info));
+                let _ = tx.send(Incoming::Closed(info)).await;
                 return;
             }
             Ok(_) => {}
             Err(err) => {
-                let _ = tx.send(Incoming::Failed(err.to_string()));
+                let _ = tx.send(Incoming::Failed(err.to_string())).await;
                 return;
             }
         }
     }
-    let _ = tx.send(Incoming::Closed(None));
+    let _ = tx.send(Incoming::Closed(None)).await;
 }
 
 async fn keepalive(conn: Arc<Conn>, mut pongs: watch::Receiver<u64>, timing: KeepaliveTiming) {

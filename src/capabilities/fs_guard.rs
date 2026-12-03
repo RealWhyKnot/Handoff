@@ -172,7 +172,7 @@ pub(crate) fn normalized_for_match(path: &str) -> String {
     out
 }
 
-type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+type Env<'lookup> = &'lookup dyn Fn(&str) -> Option<String>;
 
 fn os_env(key: &str) -> Option<String> {
     std::env::var(key).ok()

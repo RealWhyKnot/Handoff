@@ -1140,7 +1140,7 @@ mod tests {
         assert!(!typed_question(Term::Once).contains("or o"));
     }
 
-    async fn within<F: std::future::Future>(future: F) -> F::Output {
+    async fn within<Fut: std::future::Future>(future: Fut) -> Fut::Output {
         tokio::time::timeout(Duration::from_secs(5), future)
             .await
             .expect("timed out")

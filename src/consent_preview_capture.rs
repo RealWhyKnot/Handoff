@@ -186,10 +186,15 @@ pub(crate) struct Shot {
     pub flags: u32,
 }
 
-pub(crate) fn capture<S, C>(name: &str, title: &str, show: S, close: C) -> Result<Shot, String>
+pub(crate) fn capture<ShowFn, CloseFn>(
+    name: &str,
+    title: &str,
+    show: ShowFn,
+    close: CloseFn,
+) -> Result<Shot, String>
 where
-    S: FnOnce() + Send + 'static,
-    C: Fn(HWND) + Send + 'static,
+    ShowFn: FnOnce() + Send + 'static,
+    CloseFn: Fn(HWND) + Send + 'static,
 {
     let desk_name = wide(&format!("handoff-preview-{}", std::process::id()));
     // SAFETY: desk_name is a live NUL-terminated string and the other pointers may be null.

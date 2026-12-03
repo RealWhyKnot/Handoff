@@ -110,9 +110,9 @@ fn detect(file: &mut fs::File) -> io::Result<Enc> {
     })
 }
 
-pub(super) struct LineReader<'a> {
-    src: &'a fs::File,
-    cancel: &'a CancellationToken,
+pub(super) struct LineReader<'reader> {
+    src: &'reader fs::File,
+    cancel: &'reader CancellationToken,
     enc: Enc,
     buf: Vec<u8>,
     pos: usize,
@@ -121,8 +121,12 @@ pub(super) struct LineReader<'a> {
     pub(super) cancelled: bool,
 }
 
-impl<'a> LineReader<'a> {
-    pub(super) fn new(src: &'a fs::File, enc: Enc, cancel: &'a CancellationToken) -> Self {
+impl<'reader> LineReader<'reader> {
+    pub(super) fn new(
+        src: &'reader fs::File,
+        enc: Enc,
+        cancel: &'reader CancellationToken,
+    ) -> Self {
         LineReader {
             src,
             cancel,

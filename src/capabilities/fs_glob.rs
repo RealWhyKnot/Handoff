@@ -100,10 +100,10 @@ fn get_esc(chunk: &[u8]) -> Result<(char, &[u8]), &'static str> {
     Ok((rune, rest))
 }
 
-fn match_chunk<'a>(
+fn match_chunk<'slice>(
     mut chunk: &[u8],
-    mut slice: &'a [u8],
-) -> Result<Option<&'a [u8]>, &'static str> {
+    mut slice: &'slice [u8],
+) -> Result<Option<&'slice [u8]>, &'static str> {
     let mut failed = false;
     while !chunk.is_empty() {
         if !failed && slice.is_empty() {

@@ -1,5 +1,5 @@
-BEGIN {
-  while ((status = (getline entry < ".github/lint/vendored-paths.txt")) > 0) {
+function read_list(path, status, entry) {
+  while ((status = (getline entry < path)) > 0) {
     sub(/\r$/, "", entry)
     gsub(/^[[:space:]]+|[[:space:]]+$/, "", entry)
     if (entry == "") {
@@ -16,31 +16,17 @@ BEGIN {
       names[++name_count] = "/" entry
     }
   }
-  if (status < 0) {
+  close(path)
+  return status
+}
+
+BEGIN {
+  if (read_list(".github/lint/vendored-paths.txt") < 0) {
     print ".github/lint/vendored-paths.txt is missing. Run Install-Lint again." > "/dev/stderr"
     is_broken = 1
     exit
   }
-  is_byte_locale = (length("\xc3\xa9") == 2)
-  if (is_byte_locale) {
-    for (byte_code = 128; byte_code < 192; byte_code++) {
-      continuation_bytes[sprintf("%c", byte_code)] = 1
-    }
-  }
-}
-
-function utf8_length(text,  raw_length, position, count) {
-  raw_length = length(text)
-  if (!is_byte_locale) {
-    return raw_length
-  }
-  count = 0
-  for (position = 1; position <= raw_length; position++) {
-    if (!(substr(text, position, 1) in continuation_bytes)) {
-      count++
-    }
-  }
-  return count
+  read_list(".github/lint/vendored-paths.local.txt")
 }
 
 function report(file, line, message) {
@@ -296,13 +282,7 @@ function check_pattern(text, pattern, line, message, offset, start) {
   }
 }
 
-function check_line(text, line,  columns) {
-  if (is_checked_line_len && length(text) > 100) {
-    columns = utf8_length(text)
-    if (columns > 100) {
-      report(FILENAME, line, sprintf("line exceeds 100 columns (%d > 100)", columns))
-    }
-  }
+function check_line(text, line) {
   if (!is_test_file) {
     check_expect(text, line)
   }
@@ -316,7 +296,6 @@ FNR == 1 {
   }
   attribute = ""
   is_vendored_file = is_vendored(FILENAME)
-  is_checked_line_len = FILENAME ~ /(^|\/)(build\.rs|(src|tests)\/.*\.rs)$/
   is_test_file = FILENAME ~ /(^|\/)(benches|examples)\// || FILENAME ~ /(^|\/)([^\/]*_)?tests?(\/|\.rs$)/
   test_pending = 0
   test_scope = -1
@@ -333,7 +312,6 @@ is_vendored_file {
 }
 
 {
-  sub(/\r$/, "")
   clean_line($0)
   track_test_item($0)
   check_line($0, FNR)

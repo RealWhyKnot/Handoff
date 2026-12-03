@@ -448,6 +448,9 @@ function Measure-StyleRule {
     }
 
     $all = $ScriptBlockAst.FindAll({ $true }, $true)
+    foreach ($hit in @(Get-SingleLetterNameHit -Nodes $all)) {
+        New-StyleRecord -Rule 'StyleSingleLetterName' -Extent $hit.Extent -Detail $hit.Name
+    }
     $kinds = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.HashSet[string]]]::new()
     foreach ($assignment in $all) {
         if ($assignment -is [AssignmentStatementAst] -and $assignment.Operator -eq [TokenKind]::Equals) {
@@ -529,6 +532,7 @@ function Measure-StyleRule {
     }
 }
 
+Import-Module -Name (Join-Path $PSScriptRoot 'PSStyleNames.psm1')
 $script:ParameterCache = @{}
 $script:NativeCache = @{}
 $script:PathCommands = @(
@@ -563,6 +567,7 @@ $script:Messages = @{
     StyleExitCode         = 'Check $LASTEXITCODE right after {0} (PS-2).'
     StyleLiteralPath      = 'Pass this path to {0} with -LiteralPath; -Path reads [ and ] as wildcards (PS-8).'
     StyleRelativePath     = 'Build ''{0}'' with Join-Path from $PSScriptRoot (PS-8).'
+    StyleSingleLetterName = 'Single-letter name ''{0}''; spell the name out (GEN-8).'
 }
 
 Export-ModuleMember -Function Measure-StyleRule

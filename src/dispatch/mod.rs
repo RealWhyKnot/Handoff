@@ -66,9 +66,9 @@ impl Ctx {
     }
 }
 
-pub fn handler<F, Fut>(function: F) -> Handler
+pub fn handler<Func, Fut>(function: Func) -> Handler
 where
-    F: Fn(Ctx, Args) -> Fut + Send + Sync + 'static,
+    Func: Fn(Ctx, Args) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = CapResult> + Send + 'static,
 {
     Arc::new(move |ctx, args| Box::pin(function(ctx, args)))

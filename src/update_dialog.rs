@@ -425,8 +425,8 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-struct CallbackContext<'a> {
-    closing: &'a CancellationToken,
+struct CallbackContext<'token> {
+    closing: &'token CancellationToken,
 }
 
 #[cfg(windows)]

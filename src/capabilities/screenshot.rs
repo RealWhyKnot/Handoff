@@ -75,9 +75,12 @@ async fn screenshot_handler(ctx: Ctx, args: Args) -> CapResult {
     .await
 }
 
-pub async fn capture_within_budget<F, Fut>(mut opts: ScreenshotOptions, mut capture: F) -> CapResult
+pub async fn capture_within_budget<CaptureFn, Fut>(
+    mut opts: ScreenshotOptions,
+    mut capture: CaptureFn,
+) -> CapResult
 where
-    F: FnMut(ScreenshotOptions) -> Fut,
+    CaptureFn: FnMut(ScreenshotOptions) -> Fut,
     Fut: Future<Output = Result<Screenshot, HandlerError>>,
 {
     for attempt in 0..2 {

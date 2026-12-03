@@ -203,8 +203,8 @@ pub async fn run_pwsh_echo(
     Err(failure_for(result, ""))
 }
 
-async fn collect_lines<R: AsyncRead + Unpin>(
-    pipe: R,
+async fn collect_lines<Reader: AsyncRead + Unpin>(
+    pipe: Reader,
     progress: Option<Progress>,
     cap: usize,
 ) -> std::io::Result<(Vec<u8>, bool)> {
@@ -697,14 +697,14 @@ mod tests {
             "Write-Output \"child=$($child.Id)\"\n",
             "Start-Sleep 120\n",
         );
-        let (found, mut children) = tokio::sync::mpsc::unbounded_channel();
+        let (found, mut children) = tokio::sync::mpsc::channel(64);
         let progress: Progress = std::sync::Arc::new(move |line: String| {
             if let Some(pid) = line
                 .trim()
                 .strip_prefix("child=")
                 .and_then(|pid| pid.parse::<u32>().ok())
             {
-                let _ = found.send(pid);
+                let _ = found.try_send(pid);
             }
         });
         let cancel = CancellationToken::new();
@@ -900,9 +900,9 @@ mod tests {
         if !cfg!(windows) {
             return;
         }
-        let (said, mut lines) = tokio::sync::mpsc::unbounded_channel();
+        let (said, mut lines) = tokio::sync::mpsc::channel(64);
         let progress: Progress = std::sync::Arc::new(move |line: String| {
-            let _ = said.send(line.trim().to_string());
+            let _ = said.try_send(line.trim().to_string());
         });
         let cancel = CancellationToken::new();
         let running = {

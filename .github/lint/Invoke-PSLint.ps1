@@ -30,9 +30,10 @@ function Get-VendoredPattern {
     [CmdletBinding()]
     [OutputType([string])]
     param(
-        [Parameter(Mandatory)][string] $Path
+        [Parameter(Mandatory)][string[]] $Path
     )
-    $parts = @(foreach ($line in [IO.File]::ReadAllLines($Path)) {
+    $existing = @($Path | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+    $parts = @(foreach ($line in @(foreach ($list in $existing) { [IO.File]::ReadAllLines($list) })) {
             $entry = $line.Trim()
             if (-not $entry) {
                 continue
@@ -136,7 +137,7 @@ if (-not (Test-Path -LiteralPath $vendoredList -PathType Leaf)) {
     [Console]::Error.WriteLine("vendored-paths.txt is missing in $lint. Run Install-Lint again.")
     exit 2
 }
-$vendored = Get-VendoredPattern -Path $vendoredList
+$vendored = Get-VendoredPattern -Path $vendoredList, (Join-Path $lint 'vendored-paths.local.txt')
 
 if (-not $SevenProfile) {
     $SevenProfile = New-SevenProfile

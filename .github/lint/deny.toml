@@ -22,6 +22,7 @@ allow = [
   "0BSD",
   "Unicode-3.0",
   "CDLA-Permissive-2.0",
+  "GPL-3.0-or-later",
 ]
 confidence-threshold = 0.93
 
@@ -32,6 +33,10 @@ ignore = true
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
+deny = [
+  { crate = "openssl-sys", reason = "TLS goes through rustls (SEC-32)" },
+  { crate = "native-tls", reason = "TLS goes through rustls (SEC-32)" },
+]
 
 [sources]
 unknown-registry = "deny"

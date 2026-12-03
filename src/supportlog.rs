@@ -139,8 +139,8 @@ impl Visit for Message {
     }
 }
 
-impl<S: Subscriber> Layer<S> for FileLayer {
-    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+impl<Sub: Subscriber> Layer<Sub> for FileLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, Sub>) {
         if !event.metadata().target().starts_with("handoff") {
             return;
         }

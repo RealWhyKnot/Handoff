@@ -1,7 +1,7 @@
 allow-unwrap-in-tests = true
-allowed-idents-below-min-chars = []
 avoid-breaking-exported-api = false
 max-fn-params-bools = 1
+allowed-idents-below-min-chars = []
 min-ident-chars-threshold = 1
 disallowed-macros = [
     { path = "log::trace", reason = "log through tracing" },
@@ -10,4 +10,11 @@ disallowed-macros = [
     { path = "log::warn", reason = "log through tracing" },
     { path = "log::error", reason = "log through tracing" },
     { path = "log::log", reason = "log through tracing" },
+]
+disallowed-methods = [
+    { path = "reqwest::Client::new", reason = "build one shared client with connect_timeout and timeout (BE-7)" },
+    { path = "reqwest::get", reason = "send through the shared client with timeouts (BE-7)" },
+    { path = "reqwest::blocking::Client::new", reason = "build one shared client with connect_timeout and timeout (BE-7)", allow-invalid = true },
+    { path = "reqwest::blocking::get", reason = "send through the shared client with timeouts (BE-7)", allow-invalid = true },
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "use a bounded mpsc::channel(n) (BE-15)", allow-invalid = true },
 ]
