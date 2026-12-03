@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s inherit_errexit
+
+root=$(git rev-parse --show-toplevel)
+cd "${root}"
+timeout 1200 cargo test --workspace --all-targets --locked
