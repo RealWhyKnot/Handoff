@@ -560,7 +560,7 @@ fn open_link(window: HWND, link: *const u16) {
 #[cfg(windows)]
 unsafe extern "system" fn dialog_callback(
     window: HWND,
-    notification: TASKDIALOG_NOTIFICATIONS,
+    notification: u32,
     _wparam: WPARAM,
     lparam: LPARAM,
     callback_data: isize,
@@ -571,7 +571,7 @@ unsafe extern "system" fn dialog_callback(
     let callback_ctx = unsafe {
         &*ptr::with_exposed_provenance::<CallbackContext<'_>>(callback_data.cast_unsigned())
     };
-    match notification {
+    match TASKDIALOG_NOTIFICATIONS(notification.cast_signed()) {
         TDN_CREATED => {
             let owner = crate::dialog_owner::attach_to_console(window);
             tracing::debug!("update dialog owner: {owner:?}");
