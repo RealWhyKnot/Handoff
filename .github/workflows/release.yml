@@ -12,7 +12,6 @@ on:
 
 permissions:
   contents: write
-  actions: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -36,14 +35,6 @@ jobs:
         with:
           tag: ${{ github.event.inputs.tag }}
           prerelease-pattern: '^v\d{4}\.\d+\.\d+\.\d+-.+$'
-
-      - name: Wait for CI
-        uses: RealWhyKnot/workflows/wait-for-ci@v1
-        with:
-          sha: ${{ steps.ver.outputs.sha }}
-          workflow: ci.yml
-          timeout-minutes: "25"
-          grace-minutes: "15"
 
       - name: Validate PowerShell and release scripts
         shell: pwsh

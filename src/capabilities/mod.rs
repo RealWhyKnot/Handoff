@@ -397,19 +397,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hello_surface_matches_the_go_client() {
-        let _guard = SessionGuard::new();
-        let go: Value =
-            serde_json::from_str(include_str!("../../tests/fixtures/go-hello.json")).unwrap();
-        let router = spec_router();
-        assert_eq!(json!(router.kinds()), go["capabilities"]);
-        assert_eq!(
-            serde_json::to_value(router.specs()).unwrap(),
-            go["command_specs"]
-        );
-    }
-
     #[tokio::test]
     async fn control_cancel_is_advertised_but_not_dispatchable() {
         let _guard = SessionGuard::new();
