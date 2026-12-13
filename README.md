@@ -2,26 +2,21 @@
   <img src=".github/assets/banner.png" alt="Handoff" width="100%">
 </p>
 
+<p align="center">Your helper only needs a browser.</p>
+
 <p align="center">
-  <a href="https://github.com/RealWhyKnot/Handoff/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/RealWhyKnot/Handoff/ci.yml?branch=main&label=ci&style=flat-square&labelColor=0a246a"></a>
-  <a href="https://github.com/RealWhyKnot/Handoff/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/RealWhyKnot/Handoff?label=release&style=flat-square&labelColor=0a246a&color=3a6ea5"></a>
-  <a href="https://github.com/RealWhyKnot/Handoff/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/RealWhyKnot/Handoff/total?label=downloads&style=flat-square&labelColor=0a246a&color=3a6ea5"></a>
-  <a href="https://handoff.whyknot.dev"><img alt="handoff.whyknot.dev status" src="https://img.shields.io/website?url=https%3A%2F%2Fhandoff.whyknot.dev%2Fhealth&label=handoff.whyknot.dev&up_message=online&down_message=offline&style=flat-square&labelColor=0a246a"></a>
-  <img alt="Windows 10 and 11, 64-bit" src="https://img.shields.io/badge/windows-10%20%7C%2011%20x64-3a6ea5?style=flat-square&labelColor=0a246a">
-  <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-3a6ea5?style=flat-square&labelColor=0a246a"></a>
+  <a href="https://github.com/RealWhyKnot/Handoff/releases/latest"><img src=".github/assets/download.svg" alt="Download Handoff"></a>
+  <a href="https://handoff.whyknot.dev"><img src=".github/assets/website.svg" alt="Handoff website"></a>
+  <a href="https://handoff.whyknot.dev/docs"><img src=".github/assets/api.svg" alt="API docs"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/RealWhyKnot/Handoff/releases/latest">Download</a> ·
-  <a href="https://handoff.whyknot.dev">Website</a> ·
-  <a href="https://handoff.whyknot.dev/docs">API docs</a> ·
-  <a href="https://github.com/RealWhyKnot/Handoff/issues/new">Report a bug</a> ·
-  <a href=".github/SECURITY.md">Security</a>
+  <a href="https://github.com/RealWhyKnot/Handoff/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/RealWhyKnot/Handoff?label=&amp;style=flat-square&amp;labelColor=0a246a&amp;color=1855ab"></a>
+  <a href="https://github.com/RealWhyKnot/Handoff/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/RealWhyKnot/Handoff/total?label=downloads&amp;style=flat-square&amp;labelColor=0a246a&amp;color=386795"></a>
+  <a href="https://handoff.whyknot.dev"><img alt="handoff.whyknot.dev status" src="https://img.shields.io/website?url=https%3A%2F%2Fhandoff.whyknot.dev%2Fhealth&amp;label=relay&amp;up_message=online&amp;down_message=offline&amp;style=flat-square&amp;labelColor=0a246a&amp;up_color=16705a&amp;down_color=af2842"></a>
 </p>
 
-Let someone troubleshoot your Windows PC from their browser. Run `handoff.exe`, send them the session link it prints, and watch every command they run right in your console.
-
-Your PC only opens an outbound connection to `handoff.whyknot.dev`, so you don't need port forwarding or a VPN.
+Handoff lets someone troubleshoot your Windows PC while you watch each command in the console. Your PC only makes an outbound connection to `handoff.whyknot.dev`. You don't need port forwarding or a VPN.
 
 ## Quick start
 
@@ -29,13 +24,16 @@ Requires 64-bit Windows 10 or 11.
 
 1. Download `handoff.exe` from the [latest release](https://github.com/RealWhyKnot/Handoff/releases/latest).
 2. Run it for the menu, or `handoff new` to start a session immediately.
-3. Send the printed link to whoever is helping you.
+3. Send the link Handoff prints to someone you trust. They can open it in their browser.
 
-Press `Ctrl+C` or `q` to end the session.
+> [!IMPORTANT]
+> You can end the session at any time. Press <kbd>Ctrl</kbd> + <kbd>C</kbd> or <kbd>q</kbd> in the Handoff console.
 
 ## What the helper can run
 
-Helpers can inspect hardware and system info, run network checks (ping, traceroute, DNS, HTTP, TLS, Wi-Fi, firewall), check processes, services, drivers, event logs, registry keys, Windows Update, Defender, installed apps, startup items, scheduled tasks, printers, files, Raspberry Pi Pico boards, and PowerShell, or tunnel to a port on your PC or local network (like a router admin page).
+A helper can check hardware, processes, services, drivers, event logs, registry keys, installed apps, Windows Update, and Defender. Network checks include ping, traceroute, DNS, HTTP, TLS, Wi-Fi, and the firewall.
+
+They can also work with files, printers, scheduled tasks, startup items, and Raspberry Pi Pico boards. PowerShell commands and tunnels to ports on your PC or local network require your approval.
 
 See the full list in the [command reference](https://handoff.whyknot.dev/docs#commands) or [OpenAPI spec](https://handoff.whyknot.dev/openapi.json).
 
@@ -43,7 +41,11 @@ See the full list in the [command reference](https://handoff.whyknot.dev/docs#co
 
 Anything that modifies your PC waits for your approval first: killing processes, changing services, uploading/creating/deleting files, running PowerShell, opening tunnels, or putting a Pico into BOOTSEL / flashing / saving / resetting it. Saying yes allows that command for the rest of the session; saying no blocks it until the session ends.
 
-For read-only help, start with `handoff new --consent deny` to automatically turn down all modifying commands.
+For **read-only help**, start Handoff with this command. It automatically declines requests to change your PC.
+
+```powershell
+handoff new --consent deny
+```
 
 ## Updating and uninstalling
 
@@ -56,9 +58,12 @@ To uninstall, delete `handoff.exe`. To wipe saved files too, delete:
 
 ## Helpers, CLI, and API
 
-Open the session link in a browser, or use the CLI:
-- `handoff connect <link>` opens a session from your terminal.
-- `handoff exec <token> <kind>` runs one command and prints the output.
+Open the session link in a browser or use the CLI.
+
+| What you want to do | Command |
+| --- | --- |
+| Open a session in your terminal | `handoff connect <link>` |
+| Run one command and print the output | `handoff exec <token> <kind>` |
 
 You can also script against the relay's HTTP API ([docs](https://handoff.whyknot.dev/docs), [OpenAPI](https://handoff.whyknot.dev/openapi.json)):
 
@@ -97,7 +102,7 @@ Output goes to `target/release/handoff.exe`. `pico.*` commands use `picotool` fr
 cargo build --release --features embed_picotool
 ```
 
-Open an [issue](https://github.com/RealWhyKnot/Handoff/issues/new) before sending a PR. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Open an [issue](https://github.com/RealWhyKnot/Handoff/issues/new) before sending a PR. See [CONTRIBUTING.md](CONTRIBUTING.md) or [report a security issue](.github/SECURITY.md).
 
 ## License
 
