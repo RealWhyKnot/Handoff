@@ -102,6 +102,13 @@ pub async fn run_pwsh_full(
     run_pwsh_echo(cancel, script, None, Echo::Both).await
 }
 
+fn windows_powershell() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"))
+}
+
 pub async fn run_pwsh_echo(
     cancel: &CancellationToken,
     script: &str,
@@ -127,7 +134,7 @@ pub async fn run_pwsh_echo(
         ))
     })?;
     let native_exit = NativeExitFile::new();
-    let mut command = Command::new("powershell.exe");
+    let mut command = Command::new(windows_powershell());
     command
         .args([
             "-NoProfile",
@@ -416,6 +423,20 @@ mod tests {
     use serde_json::json;
 
     const SLOT_AND_STARTUP: std::time::Duration = std::time::Duration::from_secs(120);
+
+    #[test]
+    fn windows_powershell_comes_from_the_system_folder() {
+        if !cfg!(windows) {
+            return;
+        }
+        let shell = windows_powershell();
+        let root = std::env::var_os("SystemRoot").unwrap();
+        assert!(
+            shell.is_file() && shell.starts_with(root),
+            "{}",
+            shell.display()
+        );
+    }
 
     #[test]
     fn single_quotes_are_doubled() {
