@@ -15,7 +15,6 @@ You need 64-bit Windows 10 or 11, Rust from rustup with the Visual Studio C++ bu
 ```powershell
 git clone https://github.com/RealWhyKnot/Handoff
 cd Handoff
-git config core.hooksPath .githooks
 cargo build --release
 ```
 
@@ -23,11 +22,11 @@ cargo build --release
 
 Keep the change small. A cleanup you noticed on the way goes in its own PR.
 
-Run `./.github/lint/lint.ps1`. It runs the style check, `cargo fmt --check`, `cargo clippy` with warnings as errors, `cargo test` and the PowerShell and shell lint, the same checks CI runs. The shell lint needs shellcheck and shfmt on your PATH, and on Windows it runs through Git Bash.
+Run `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. All three need to pass.
 
 ### Commits
 
-Commit subjects look like `type(scope): summary`, where `type` is one of `feat`, `fix`, `chore`, `ci`, `docs`, `refactor`, `revert`, `test`, `perf`, `diag` or `style`. The prepare-commit-msg hook adds the version stamp at the end, and the commit-msg hook checks the format.
+Commit subjects look like `type(scope): summary`, where `type` is one of `feat`, `fix`, `chore`, `ci`, `docs`, `refactor`, `revert`, `test`, `perf`, `diag` or `style`. I add the version stamp at the end when I merge, so leave it out.
 
 ### New commands
 
