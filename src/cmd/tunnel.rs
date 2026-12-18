@@ -25,8 +25,21 @@ pub const PORT_SCAN_RANGE: u32 = 20;
 pub const USAGE: &str =
     "usage: handoff tunnel <connect-token> [--local-port PORT] [--relay URL] [--http-host HOST]";
 
-fn short_sid(token: &str) -> &str {
-    token.get(..11).unwrap_or(token)
+fn tunnel_log_node(token: &str) -> &str {
+    let bytes = token.as_bytes();
+    for (index, window) in bytes.windows(6).enumerate() {
+        if window[0] == b'n'
+            && (b'1'..=b'9').contains(&window[1])
+            && window[2] == b'_'
+            && window[3] == b't'
+            && window[4] == b'k'
+            && window[5] == b'_'
+            && let Some(node) = token.get(index..index + 2)
+        {
+            return node;
+        }
+    }
+    "unknown"
 }
 
 pub fn tunnel(args: &[String]) -> i32 {
@@ -40,8 +53,8 @@ pub fn tunnel(args: &[String]) -> i32 {
     };
 
     tracing::info!(
-        "tunnel-client start token={} local={} relay={}",
-        short_sid(&opts.token),
+        "tunnel-client start node={} local={} relay={}",
+        tunnel_log_node(&opts.token),
         opts.local_port,
         opts.relay
     );
@@ -139,6 +152,20 @@ mod tests {
         Callback, ErrorResponse, Request, Response,
     };
     use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+    #[test]
+    fn connect_token_log_id_is_the_node_only() {
+        let token = "n1_tk_aaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(tunnel_log_node(token), "n1");
+        assert!(!tunnel_log_node(token).contains("aaaa"));
+        assert!(!tunnel_log_node(token).contains('_'));
+        assert_eq!(
+            tunnel_log_node("https://relay.example/api/tunnel/n7_tk_aaaaaaaaaaaaaaaaaaaa"),
+            "n7"
+        );
+        assert_eq!(tunnel_log_node("n1_aaaaaaaaaaaaaaaa"), "unknown");
+        assert_eq!(tunnel_log_node("not-a-token"), "unknown");
+    }
 
     fn strs(items: &[&str]) -> Vec<String> {
         items.iter().map(std::string::ToString::to_string).collect()
