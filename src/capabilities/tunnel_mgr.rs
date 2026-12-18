@@ -1,27 +1,43 @@
 use super::tunnel::TunnelBridge;
 use super::tunnel_host::Lookup;
+use super::tunnel_host::canonical_ip;
+use super::tunnel_host::host_names_this_computer;
+use super::tunnel_host::is_allowed_tunnel_target_ip;
 use super::tunnel_host::system_lookup;
 use super::tunnel_host::validate_tunnel_target_host_with;
 use super::tunnel_state::Frame;
 use super::tunnel_state::MAX_FRAME_PAYLOAD;
 use super::tunnel_state::StateInner;
 use super::tunnel_state::TunnelState;
+use crate::util::go_quote;
 use base64::Engine;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
 pub struct TunnelMgr {
     bridge: Arc<dyn TunnelBridge>,
+    lookup: Lookup,
     tunnels: Mutex<HashMap<String, Arc<TunnelState>>>,
 }
 
 impl TunnelMgr {
     pub fn new(bridge: Arc<dyn TunnelBridge>) -> Arc<TunnelMgr> {
+        TunnelMgr::with_lookup(bridge, system_lookup)
+    }
+
+    pub fn with_lookup(bridge: Arc<dyn TunnelBridge>, lookup: Lookup) -> Arc<TunnelMgr> {
         Arc::new(TunnelMgr {
             bridge,
+            lookup,
             tunnels: Mutex::new(HashMap::new()),
         })
+    }
+
+    #[must_use]
+    pub fn resolver(&self) -> Lookup {
+        self.lookup
     }
 
     fn tunnels(&self) -> MutexGuard<'_, HashMap<String, Arc<TunnelState>>> {
@@ -44,7 +60,7 @@ impl TunnelMgr {
         port: i64,
         host: &str,
     ) -> Result<Arc<TunnelState>, String> {
-        self.open_with(tunnel_id, port, host, system_lookup).await
+        self.open_with(tunnel_id, port, host, self.lookup).await
     }
 
     pub async fn open_with(
@@ -54,6 +70,17 @@ impl TunnelMgr {
         host: &str,
         lookup: Lookup,
     ) -> Result<Arc<TunnelState>, String> {
+        let (display, dial_ip) = validate_tunnel_target_host_with(host, lookup).await?;
+        self.open_resolved(tunnel_id, port, &display, &dial_ip)
+    }
+
+    pub fn open_resolved(
+        &self,
+        tunnel_id: &str,
+        port: i64,
+        display: &str,
+        dial_ip: &str,
+    ) -> Result<Arc<TunnelState>, String> {
         if tunnel_id.is_empty() {
             return Err("tunnel.open: tunnel_id is required".to_string());
         }
@@ -62,11 +89,33 @@ impl TunnelMgr {
                 "tunnel.open: local_port must be 1..65535 (got {port})"
             ));
         }
-        let mut host = host.trim();
-        if host.is_empty() {
-            host = "127.0.0.1";
+        let dial_ip = dial_ip.trim();
+        let Some(parsed) = dial_ip.parse::<IpAddr>().ok() else {
+            return Err(format!(
+                "tunnel.open: resolved address {} is not an IP address",
+                go_quote(dial_ip)
+            ));
+        };
+        if !is_allowed_tunnel_target_ip(parsed) {
+            return Err(format!(
+                "tunnel.open: host {} resolves outside the local network ({})",
+                go_quote(display),
+                canonical_ip(parsed)
+            ));
         }
-        let (display, dial_ip) = validate_tunnel_target_host_with(host, lookup).await?;
+        if !host_names_this_computer(display) && canonical_ip(parsed).is_loopback() {
+            return Err(format!(
+                "tunnel.open: host {} resolves to this computer ({})",
+                go_quote(display),
+                canonical_ip(parsed)
+            ));
+        }
+        let dial_host = canonical_ip(parsed).to_string();
+        let display = if display.trim().is_empty() {
+            dial_host.clone()
+        } else {
+            display.trim().to_string()
+        };
 
         let mut tunnels = self.tunnels();
         if let Some(existing) = tunnels.get(tunnel_id) {
@@ -81,7 +130,7 @@ impl TunnelMgr {
             id: tunnel_id.to_string(),
             local_port: port,
             local_host: display,
-            dial_host: dial_ip,
+            dial_host,
             bridge: Arc::clone(&self.bridge),
             done: CancellationToken::new(),
             inner: Mutex::new(StateInner::default()),

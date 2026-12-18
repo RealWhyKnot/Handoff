@@ -150,6 +150,18 @@ pub async fn validate_tunnel_target_host_with(
             ));
         }
     }
+    if !host_names_this_computer(host)
+        && let Some(loopback) = addrs
+            .iter()
+            .copied()
+            .find(|ip| canonical_ip(*ip).is_loopback())
+    {
+        return Err(format!(
+            "tunnel.open: host {} resolves to this computer ({})",
+            go_quote(host),
+            canonical_ip(loopback)
+        ));
+    }
     Ok((host.to_string(), canonical_ip(addrs[0]).to_string()))
 }
 
@@ -166,7 +178,7 @@ pub fn is_reasonable_tunnel_hostname(host: &str) -> bool {
     })
 }
 
-fn canonical_ip(ip: IpAddr) -> IpAddr {
+pub(super) fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),
@@ -208,16 +220,40 @@ fn is_loopback_ip_text(host: &str) -> bool {
         .is_ok_and(|ip| canonical_ip(ip).is_loopback())
 }
 
+pub(super) fn host_names_this_computer(host: &str) -> bool {
+    let host = host.trim();
+    host.is_empty() || host.eq_ignore_ascii_case("localhost") || is_loopback_ip_text(host)
+}
+
 #[must_use]
 pub fn tunnel_target_description(host_arg: &str, port: i64) -> String {
+    tunnel_consent_target(host_arg, port, "")
+}
+
+#[must_use]
+pub fn tunnel_consent_target(host_arg: &str, port: i64, resolved: &str) -> String {
     let mut host = host_arg.trim();
     if host.is_empty() {
         host = "127.0.0.1";
     }
-    if host.eq_ignore_ascii_case("localhost") || is_loopback_ip_text(host) {
-        return format!("a service running on this computer ({host}:{port})");
+    let pinned = resolved.trim();
+    let same_address = pinned.is_empty() || pinned.eq_ignore_ascii_case(host);
+    let host_port = join_host_port(host, port);
+    if host_names_this_computer(host) {
+        if same_address {
+            return format!("a service running on this computer ({host_port})");
+        }
+        return format!("a service running on this computer ({host_port}, address {pinned})");
     }
+    if same_address {
+        return format!(
+            "a device on this computer's local network, {host_port} \
+             (for example a router or printer)"
+        );
+    }
+    let pinned_port = join_host_port(pinned, port);
     format!(
-        "a device on this computer's local network, {host}:{port} (for example a router or printer)"
+        "a device on this computer's local network, {host} ({pinned_port}) \
+         (for example a router or printer)"
     )
 }

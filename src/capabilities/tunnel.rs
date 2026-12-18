@@ -11,6 +11,7 @@ pub use super::tunnel_host::is_allowed_tunnel_target_ip;
 pub use super::tunnel_host::is_reasonable_tunnel_hostname;
 pub use super::tunnel_host::join_host_port;
 pub use super::tunnel_host::split_host_port_ok;
+pub use super::tunnel_host::tunnel_consent_target;
 pub use super::tunnel_host::tunnel_target_description;
 pub use super::tunnel_host::validate_tunnel_target_host;
 pub use super::tunnel_host::validate_tunnel_target_host_with;
@@ -182,17 +183,18 @@ async fn open_handler(ctx: Ctx, args: Args) -> CapResult {
             "tunnel.open: tunnel manager not registered",
         ));
     };
-    check_tunnel_host_text(&host_arg).map_err(HandlerError::plain)?;
+    let (display, dial_ip) = validate_tunnel_target_host_with(&host_arg, mgr.resolver())
+        .await
+        .map_err(HandlerError::plain)?;
 
     let summary = format!(
         "Opens a network tunnel so the helper can reach {}. \
          It stays open until you end the session or the helper closes it.",
-        tunnel_target_description(&host_arg, port)
+        tunnel_consent_target(&host_arg, port, &dial_ip)
     );
     require_risk_consent(&ctx, "tunnel.open", &summary).await?;
     let tunnel = mgr
-        .open(&tunnel_id, port, &host_arg)
-        .await
+        .open_resolved(&tunnel_id, port, &display, &dial_ip)
         .map_err(HandlerError::plain)?;
     tracing::info!(
         "tunnel open tunnel={} local={}:{}",
@@ -556,6 +558,54 @@ mod tests {
         );
     }
 
+    fn loopback_lookup(host: String) -> BoxFuture<'static, Result<Vec<IpAddr>, String>> {
+        Box::pin(async move {
+            let addrs = match host.as_str() {
+                "evil.lan" => vec![IpAddr::from([127, 0, 0, 1])],
+                "wide.lan" => vec![IpAddr::from([127, 8, 8, 8])],
+                "v6.lan" | "localhost" => vec!["::1".parse().expect("loopback")],
+                "mapped.lan" => vec!["::ffff:127.0.0.1".parse().expect("mapped loopback")],
+                "mixed.lan" => vec![
+                    IpAddr::from([192, 168, 1, 50]),
+                    IpAddr::from([127, 0, 0, 1]),
+                ],
+                other => return Err(format!("unexpected host {other}")),
+            };
+            Ok(addrs)
+        })
+    }
+
+    #[tokio::test]
+    async fn manager_rejects_hostname_resolving_to_loopback() {
+        let (_, mgr) = fake();
+        let cases = [
+            ("evil.lan", "127.0.0.1"),
+            ("wide.lan", "127.8.8.8"),
+            ("v6.lan", "::1"),
+            ("mapped.lan", "127.0.0.1"),
+            ("mixed.lan", "127.0.0.1"),
+        ];
+        for (host, shown) in cases {
+            let err = mgr
+                .open_with("tn1", 5555, host, loopback_lookup)
+                .await
+                .err()
+                .expect("expected an error");
+            assert_eq!(
+                err,
+                format!("tunnel.open: host \"{host}\" resolves to this computer ({shown})")
+            );
+            assert!(mgr.get("tn1").is_none(), "{host}");
+        }
+        let tunnel = mgr
+            .open_with("tn1", 5555, "localhost", loopback_lookup)
+            .await
+            .expect("localhost may resolve to this computer");
+        assert_eq!(tunnel.local_host, "localhost");
+        assert_eq!(tunnel.dial_host, "::1");
+        assert_eq!(tunnel.dial_target(), "[::1]:5555");
+    }
+
     #[tokio::test]
     async fn manager_rejects_bad_port() {
         let (_, mgr) = fake();
@@ -680,6 +730,30 @@ mod tests {
             "a device on this computer's local network, 192.168.1.1:80 \
              (for example a router or printer)"
         );
+        assert_eq!(
+            tunnel_consent_target("fritz.repeater", 5555, "192.168.2.103"),
+            "a device on this computer's local network, fritz.repeater (192.168.2.103:5555) \
+             (for example a router or printer)"
+        );
+        assert_eq!(
+            tunnel_consent_target("localhost", 80, "::1"),
+            "a service running on this computer (localhost:80, address ::1)"
+        );
+        assert_eq!(
+            tunnel_consent_target("router.lan", 80, "fe80::1"),
+            "a device on this computer's local network, router.lan ([fe80::1]:80) \
+             (for example a router or printer)"
+        );
+        assert_eq!(
+            tunnel_consent_target("fe80::1", 80, ""),
+            "a device on this computer's local network, [fe80::1]:80 \
+             (for example a router or printer)"
+        );
+        assert_eq!(
+            tunnel_consent_target("::1", 8080, ""),
+            "a service running on this computer ([::1]:8080)"
+        );
+        assert!(!tunnel_consent_target("fritz.repeater", 80, "192.168.2.103").contains('\u{2014}'));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -781,6 +855,100 @@ mod tests {
             .await
             .unwrap_err();
             assert!(err.message.starts_with("tunnel.open: "), "{}", err.message);
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        if let Some(manager) = set_manager(old) {
+            manager.shutdown();
+        }
+    }
+
+    static PIN_LOOKUP_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    fn pin_lookup(host: String) -> BoxFuture<'static, Result<Vec<IpAddr>, String>> {
+        Box::pin(async move {
+            let call = PIN_LOOKUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if host != "printer.lan" {
+                return Err(format!("unexpected host {host}"));
+            }
+            let ip = if call == 0 {
+                IpAddr::from([192, 168, 1, 9])
+            } else {
+                IpAddr::from([10, 9, 9, 9])
+            };
+            Ok(vec![ip])
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_handler_pins_the_address_before_consent() {
+        PIN_LOOKUP_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let prompts = Arc::new(Mutex::new(String::new()));
+        let seen = Arc::clone(&prompts);
+        let _guard = SessionGuard::with_prompt(Arc::new(move |_, request| {
+            *seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = request.summary;
+            Box::pin(async { Ok(crate::consent::Answer::ForGrant) })
+        }));
+        let bridge = Arc::new(FakeBridge::default());
+        let mgr = TunnelMgr::with_lookup(Arc::<FakeBridge>::clone(&bridge), pin_lookup);
+        let old = set_manager(Some(Arc::clone(&mgr)));
+        let res = open_handler(
+            Ctx::default(),
+            args(json!({"tunnel_id": "tn1", "local_port": 80, "host": "printer.lan"})),
+        )
+        .await
+        .expect("pinned open");
+        assert_eq!(
+            res,
+            json!({"tunnel_id": "tn1", "local_port": 80, "local_host": "printer.lan"})
+        );
+        assert_eq!(
+            PIN_LOOKUP_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "consent must reuse the address resolved before the prompt"
+        );
+        let summary = prompts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(summary.contains("printer.lan"), "{summary}");
+        assert!(summary.contains("192.168.1.9"), "{summary}");
+        assert!(!summary.contains("10.9.9.9"), "{summary}");
+        assert!(!summary.contains('\u{2014}'), "{summary}");
+        let tunnel = mgr.get("tn1").expect("tunnel");
+        assert_eq!(tunnel.dial_host, "192.168.1.9");
+        assert_eq!(tunnel.dial_target(), "192.168.1.9:80");
+        if let Some(manager) = set_manager(old) {
+            manager.shutdown();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_handler_refuses_loopback_rebinding_before_consent() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        let _guard = SessionGuard::with_prompt(Arc::new(move |_, _| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(crate::consent::Answer::ForGrant) })
+        }));
+        let bridge = Arc::new(FakeBridge::default());
+        let mgr = TunnelMgr::with_lookup(Arc::<FakeBridge>::clone(&bridge), loopback_lookup);
+        let old = set_manager(Some(Arc::clone(&mgr)));
+        for host in ["evil.lan", "wide.lan", "v6.lan", "mapped.lan", "mixed.lan"] {
+            let err = open_handler(
+                Ctx::default(),
+                args(json!({"tunnel_id": "tn1", "local_port": 80, "host": host})),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.message.contains("resolves to this computer"),
+                "{host}: {}",
+                err.message
+            );
+            assert!(mgr.get("tn1").is_none(), "{host}");
         }
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
         if let Some(manager) = set_manager(old) {
