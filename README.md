@@ -104,6 +104,6 @@ cargo build --release --features embed_picotool
 
 Open an [issue](https://github.com/RealWhyKnot/Handoff/issues/new) before sending a PR. See [CONTRIBUTING.md](CONTRIBUTING.md) or [report a security issue](.github/SECURITY.md).
 
-## License
+## License and legal
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+GPL-3.0-or-later. See [LICENSE](LICENSE), [Terms of Service](TERMS.md), and [Privacy Policy](PRIVACY.md).
