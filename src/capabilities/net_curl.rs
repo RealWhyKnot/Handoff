@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use base64::Engine;
@@ -28,34 +28,80 @@ pub fn register(router: &mut Router) {
     );
 }
 
+const BLOCKED_V4: &[(Ipv4Addr, u8)] = &[
+    (Ipv4Addr::UNSPECIFIED, 8),
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+    (Ipv4Addr::new(127, 0, 0, 0), 8),
+    (Ipv4Addr::new(169, 254, 0, 0), 16),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 0, 0, 0), 24),
+    (Ipv4Addr::new(192, 0, 2, 0), 24),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    (Ipv4Addr::new(198, 18, 0, 0), 15),
+    (Ipv4Addr::new(198, 51, 100, 0), 24),
+    (Ipv4Addr::new(203, 0, 113, 0), 24),
+    (Ipv4Addr::new(224, 0, 0, 0), 4),
+    (Ipv4Addr::new(240, 0, 0, 0), 4),
+];
+
+const BLOCKED_V6: &[(Ipv6Addr, u8)] = &[
+    (Ipv6Addr::UNSPECIFIED, 96),
+    (Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0), 48),
+    (Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0), 64),
+    (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 32),
+    (Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 0), 48),
+    (Ipv6Addr::new(0x2001, 0x20, 0, 0, 0, 0, 0, 0), 28),
+    (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32),
+    (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
+    (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
+    (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+    (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10),
+    (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+];
+
+const NAT64_WELL_KNOWN: Ipv6Addr = Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0);
+
+fn in_prefix(bits: u128, base: u128, prefix: u8, width: u8) -> bool {
+    let shift = width - prefix;
+    (bits >> shift) == (base >> shift)
+}
+
+fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let bits = ip.to_bits();
+    if in_prefix(bits, NAT64_WELL_KNOWN.to_bits(), 96, 128) {
+        let address =
+            u32::try_from(bits & u128::from(u32::MAX)).expect("the lower 32 bits fit in u32");
+        return Some(Ipv4Addr::from_bits(address));
+    }
+    let segments = ip.segments();
+    (segments[0] == 0x2002)
+        .then(|| Ipv4Addr::from_bits((u32::from(segments[1]) << 16) | u32::from(segments[2])))
+}
+
+fn v4_blocked(ip: Ipv4Addr) -> bool {
+    let bits = u128::from(ip.to_bits());
+    BLOCKED_V4
+        .iter()
+        .any(|(base, prefix)| in_prefix(bits, u128::from(base.to_bits()), *prefix, 32))
+}
+
+fn v6_blocked(ip: Ipv6Addr) -> bool {
+    let bits = ip.to_bits();
+    BLOCKED_V6
+        .iter()
+        .any(|(base, prefix)| in_prefix(bits, base.to_bits(), *prefix, 128))
+}
+
 #[must_use]
 pub fn is_public_unicast(ip: IpAddr) -> bool {
     match go_ip(ip) {
-        IpAddr::V4(address) => {
-            let octets = address.octets();
-            if octets[0] == 127
-                || (octets[0] == 169 && octets[1] == 254)
-                || (octets[0] == 224 && octets[1] == 0 && octets[2] == 0)
-                || (octets[0] & 0xf0) == 224
-                || address.is_unspecified()
-                || octets[0] == 10
-                || (octets[0] == 172 && octets[1] & 0xf0 == 16)
-                || (octets[0] == 192 && octets[1] == 168)
-            {
-                return false;
-            }
-            if octets[0] == 100 && octets[1] & 0xc0 == 64 {
-                return false;
-            }
-            true
-        }
+        IpAddr::V4(address) => !v4_blocked(address),
         IpAddr::V6(address) => {
-            let octets = address.octets();
-            !(address.is_loopback()
-                || address.is_unspecified()
-                || (address.segments()[0] & 0xffc0) == 0xfe80
-                || octets[0] == 0xff
-                || (octets[0] & 0xfe) == 0xfc)
+            !embedded_v4(address).map_or_else(|| v6_blocked(address), v4_blocked)
         }
     }
 }
@@ -675,6 +721,26 @@ mod tests {
             "100.127.255.255",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
+            "0.1.2.3",
+            "255.255.255.255",
+            "240.0.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1.1.1.1",
+            "2002:7f00:1::1",
+            "2002:0a00:1::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:20::1",
+            "2001:db8::1",
+            "3fff::1",
+            "100::1",
+            "fec0::1",
         ] {
             assert!(!is_public_unicast(ip(bad)), "{bad}");
         }
@@ -688,8 +754,8 @@ mod tests {
             "100.128.0.1",
             "2606:4700::1111",
             "::ffff:1.1.1.1",
-            "255.255.255.255",
-            "0.1.2.3",
+            "64:ff9b::1.1.1.1",
+            "2002:0101:0101::1",
         ] {
             assert!(is_public_unicast(ip(good)), "{good}");
         }

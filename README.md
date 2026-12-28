@@ -39,7 +39,7 @@ See the full list in the [command reference](https://handoff.whyknot.dev/docs#co
 
 ## Consent and safety
 
-Anything that modifies your PC waits for your approval first: killing processes, changing services, uploading/creating/deleting files, running PowerShell, opening tunnels, or putting a Pico into BOOTSEL / flashing / saving / resetting it. Saying yes allows that command for the rest of the session; saying no blocks it until the session ends.
+Anything that modifies your PC waits for your approval first: killing processes, changing services, uploading/creating/deleting files, running PowerShell, opening tunnels, or putting a Pico into BOOTSEL / flashing / saving / resetting it. File and PowerShell approvals last 15 minutes by default, restarts and shutdowns ask every time, and other categories stay allowed until the session ends. Helpers can also ask for a one-time approval or a custom window up to 240 minutes. Saying no pauses repeat prompts for that category for 60 seconds instead of blocking it for the rest of the session.
 
 For **read-only help**, start Handoff with this command. It automatically declines requests to change your PC.
 

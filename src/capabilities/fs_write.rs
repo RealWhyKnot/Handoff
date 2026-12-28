@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::dispatch::{CapResult, HandlerError, Router, for_display, handler};
 
 use super::consent::require_risk_consent_showing;
-pub(crate) use super::fs_guard::{guard_delete_path, guard_write_path};
+pub(crate) use super::fs_guard::{guard_delete_path, guard_delete_tree, guard_write_path};
 
 pub fn register(router: &mut Router) {
     super::register_specs(
@@ -71,7 +71,11 @@ pub fn register(router: &mut Router) {
                     let recursive = bool_arg(&args, "recursive").unwrap_or(false);
                     let path =
                         local_path("fs.delete", &str_arg(&args, "path").unwrap_or_default())?;
-                    guard_delete_path(&path)?;
+                    if recursive {
+                        guard_delete_tree(&path)?;
+                    } else {
+                        guard_delete_path(&path)?;
+                    }
                     require_risk_consent_showing(
                         &ctx,
                         "fs.delete",
@@ -79,7 +83,11 @@ pub fn register(router: &mut Router) {
                         path_detail(&path),
                     )
                     .await?;
-                    guard_delete_path(&path)?;
+                    if recursive {
+                        guard_delete_tree(&path)?;
+                    } else {
+                        guard_delete_path(&path)?;
+                    }
                     run_blocking(move || delete(&path, recursive)).await
                 }),
             ),
@@ -447,6 +455,19 @@ mod tests {
         let removed = run("fs.delete", json!({"path": sub, "recursive": true})).await;
         assert!(removed.ok, "{}", removed.error);
         assert!(!sub.exists());
+
+        let with_secret = dir.path().join("project");
+        fs::create_dir_all(with_secret.join("nested")).unwrap();
+        let secret_file = with_secret.join("nested").join(".env");
+        fs::write(&secret_file, "API_KEY=123").unwrap();
+        let blocked = run("fs.delete", json!({"path": with_secret, "recursive": true})).await;
+        assert!(!blocked.ok, "recursive delete should reject nested secret");
+        assert!(
+            blocked.error.contains("passwords or keys"),
+            "{}",
+            blocked.error
+        );
+        assert!(secret_file.exists());
     }
 
     #[test]

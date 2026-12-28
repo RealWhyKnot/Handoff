@@ -17,6 +17,21 @@ const SECRET_DIRS: &[&str] = &[
 const SECRET_FILES: &[&str] = &[
     "consolehost_history.txt",
     "visual studio code host_history.txt",
+    ".bash_history",
+    ".zsh_history",
+    ".sh_history",
+    ".fish_history",
+    "fish_history",
+    ".python_history",
+    ".psql_history",
+    ".mysql_history",
+    ".sqlite_history",
+    ".node_repl_history",
+    ".rediscli_history",
+    ".lesshst",
+    ".irb_history",
+    ".gdb_history",
+    ".lftp_history",
     ".git-credentials",
     ".netrc",
     "_netrc",
@@ -282,6 +297,8 @@ pub(crate) fn guard_write_path(kind: &str, path: &str) -> Result<(), HandlerErro
     guard_mutable_path(kind, path, false)
 }
 
+const MAX_DELETE_SCAN_ENTRIES: usize = 100_000;
+
 pub(crate) fn guard_delete_path(path: &str) -> Result<(), HandlerError> {
     let kind = "fs.delete";
     local_path(kind, path)?;
@@ -293,6 +310,54 @@ pub(crate) fn guard_delete_path(path: &str) -> Result<(), HandlerError> {
         )));
     }
     guard_mutable_path(kind, path, true)
+}
+
+pub(crate) fn guard_delete_tree(path: &str) -> Result<(), HandlerError> {
+    guard_delete_path(path)?;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    let rules = rules(&os_env);
+    let mut stack = vec![std::path::PathBuf::from(path)];
+    let mut scanned = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|io_err| {
+            err(format!(
+                "fs.delete: couldn't inspect {} before recursive delete: {io_err}",
+                dir.display()
+            ))
+        })?;
+        for entry in entries {
+            scanned += 1;
+            if scanned > MAX_DELETE_SCAN_ENTRIES {
+                return Err(err(format!(
+                    "fs.delete: won't recursively delete {path} because it has more than {MAX_DELETE_SCAN_ENTRIES} entries to verify"
+                )));
+            }
+            let entry = entry.map_err(|io_err| {
+                err(format!(
+                    "fs.delete: couldn't inspect an item in {} before recursive delete: {io_err}",
+                    dir.display()
+                ))
+            })?;
+            let child = entry.path();
+            let child_str = child.to_string_lossy();
+            check_mutable(&rules, "fs.delete", &child_str, &child_str, true)?;
+            let file_type = entry.file_type().map_err(|io_err| {
+                err(format!(
+                    "fs.delete: couldn't inspect {} before recursive delete: {io_err}",
+                    child.display()
+                ))
+            })?;
+            if !file_type.is_symlink() && file_type.is_dir() {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
 }
 
 const SYSTEM_TREES: &[&str] = &[
@@ -701,6 +766,14 @@ mod tests {
                 "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\",
                 "PSReadLine\\Visual Studio Code Host_history.txt"
             ),
+            "C:\\Users\\bob\\.bash_history",
+            "C:\\Users\\bob\\.zsh_history",
+            "C:\\Users\\bob\\.python_history",
+            "C:\\Users\\bob\\.psql_history",
+            "C:\\Users\\bob\\.mysql_history",
+            "C:\\Users\\bob\\.sqlite_history",
+            "C:\\Users\\bob\\.node_repl_history",
+            "C:\\Users\\bob\\.lesshst",
             "C:\\Users\\bob\\certs\\server.key",
             "C:\\Users\\bob\\certs\\server.pem",
             "C:\\Users\\bob\\OpenVPN\\config\\work.ovpn",
