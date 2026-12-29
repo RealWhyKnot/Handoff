@@ -274,9 +274,14 @@ mod tests {
 
     #[test]
     fn bind_binds_requested_port_when_free() {
-        let (port, listener) = (20_000..21_000)
-            .find_map(|port| Some((port, bind_local_listener(port, true).ok()?)))
-            .expect("one port in 20000-20999 is free");
+        let (port, listener) = (0..16)
+            .find_map(|_| {
+                let probe = TcpListener::bind("127.0.0.1:0").ok()?;
+                let port = probe.local_addr().ok()?.port();
+                drop(probe);
+                Some((port, bind_local_listener(port, true).ok()?))
+            })
+            .expect("an ephemeral port can be rebound when free");
         assert_eq!(listener.local_addr().unwrap().port(), port);
     }
 
