@@ -6,6 +6,8 @@ use super::flags::parse_options;
 use super::paths::{audit_dir, support_log_path};
 use crate::util;
 
+pub const SUPPORT_URL: &str = "https://handoff.whyknot.dev/supporters";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedVersion {
     pub parts: [u64; 4],
@@ -76,9 +78,10 @@ pub fn print_version(args: &[String], version: &str) -> i32 {
 
     let field = |key: &str| info[key].as_str().unwrap_or("").to_string();
     crate::outln!("handoff {version}");
-    crate::outln!("relay:  {}", field("relay"));
-    crate::outln!("log:    {}", field("log_path"));
-    crate::outln!("audit:  {}", field("audit_dir"));
+    crate::outln!("relay:   {}", field("relay"));
+    crate::outln!("log:     {}", field("log_path"));
+    crate::outln!("audit:   {}", field("audit_dir"));
+    crate::outln!("support: {SUPPORT_URL}");
     0
 }
 
