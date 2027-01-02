@@ -3,11 +3,16 @@ use super::exec_describe::describe;
 use crate::capabilities::pwsh::normalize_numbers;
 use crate::util;
 use serde_json::{Map, Value, json};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const MAX_COMMAND_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 const LONGEST_POLL: Duration = Duration::from_secs(25);
 const REQUEST_GRACE: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const FAST_PENDING_THRESHOLD: Duration = Duration::from_millis(100);
+const PENDING_BACKOFF_MIN: Duration = Duration::from_millis(200);
+const PENDING_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const UNKNOWN_ID: UnknownId = UnknownId {
     pause: Duration::from_secs(1),
     give_up_after: Duration::from_secs(15),
@@ -28,10 +33,42 @@ pub(super) struct Awaited<'call> {
 }
 
 pub(super) fn client() -> Result<reqwest::Client, String> {
-    util::install_crypto_provider();
-    reqwest::Client::builder()
-        .build()
-        .map_err(|err| format!("build the HTTP client: {err}"))
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            util::install_crypto_provider();
+            reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|err| format!("build the HTTP client: {err}"))
+        })
+        .clone()
+}
+
+pub(super) fn session_url(
+    relay: &str,
+    segments: &[&str],
+    query: &[(&str, String)],
+) -> Result<String, String> {
+    let mut parsed =
+        url::Url::parse(relay).map_err(|err| format!("parse the relay address: {err}"))?;
+    {
+        let mut path = parsed
+            .path_segments_mut()
+            .map_err(|()| format!("relay URL {relay:?} cannot carry path segments"))?;
+        path.pop_if_empty();
+        for segment in segments {
+            path.push(segment);
+        }
+    }
+    if !query.is_empty() {
+        let mut pairs = parsed.query_pairs_mut();
+        for (key, value) in query {
+            pairs.append_pair(key, value);
+        }
+    }
+    Ok(parsed.to_string())
 }
 
 pub(super) fn remaining(deadline: Instant) -> Duration {
@@ -101,10 +138,15 @@ pub(super) fn stamp_command(payload: &mut Map<String, Value>, timeout: Duration)
 #[must_use]
 pub fn view_token_from(input: &str) -> String {
     let trimmed = input.trim();
-    if let Some(index) = trimmed.rfind("/v/") {
-        return trimmed[index + 3..].trim_matches('/').to_string();
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    if let Some(index) = without_query.rfind("/v/") {
+        return without_query[index + 3..].trim_matches('/').to_string();
     }
-    trimmed.trim_matches('/').to_string()
+    without_query.trim_matches('/').to_string()
 }
 
 async fn post_json(
@@ -137,10 +179,11 @@ pub(super) async fn run_command(
     timeout: Duration,
     until: Instant,
 ) -> Result<(Vec<u8>, u16), String> {
-    let run_url = format!(
-        "{relay}/api/sessions/{token}/run?wait_ms={}",
-        timeout.as_millis()
-    );
+    let run_url = session_url(
+        relay,
+        &["api", "sessions", token, "run"],
+        &[("wait_ms", timeout.as_millis().to_string())],
+    )?;
     let (body, status) = post_json(&run_url, payload, until + REQUEST_GRACE).await?;
     match status {
         202 => {
@@ -199,12 +242,8 @@ async fn queue_and_await(
     payload: &Map<String, Value>,
     until: Instant,
 ) -> Result<(Vec<u8>, u16), String> {
-    let (ack_body, ack_status) = post_json(
-        &format!("{relay}/api/sessions/{token}/cmd"),
-        payload,
-        until + REQUEST_GRACE,
-    )
-    .await?;
+    let cmd_url = session_url(relay, &["api", "sessions", token, "cmd"], &[])?;
+    let (ack_body, ack_status) = post_json(&cmd_url, payload, until + REQUEST_GRACE).await?;
     if ack_status != 200 {
         return Ok((ack_body, ack_status));
     }
@@ -233,14 +272,19 @@ pub(super) async fn await_result(
         command_id,
         unknown,
     } = *target;
-    let result_url = format!("{relay}/api/sessions/{token}/cmd/{command_id}");
     let deadline = until + REQUEST_GRACE;
     let http = client()?;
     let mut unknown_since: Option<Instant> = None;
+    let mut pending_pause = PENDING_BACKOFF_MIN;
 
     while Instant::now() < until {
         let wait = remaining(until).min(LONGEST_POLL);
-        let url = format!("{result_url}?wait_ms={}", wait.as_millis());
+        let url = session_url(
+            relay,
+            &["api", "sessions", token, "cmd", command_id],
+            &[("wait_ms", wait.as_millis().to_string())],
+        )?;
+        let poll_started = Instant::now();
         let resp = http
             .get(&url)
             .timeout(remaining(deadline))
@@ -267,6 +311,12 @@ pub(super) async fn await_result(
                 }
                 if got.get("status") != Some(&json!("pending")) {
                     return Ok((raw, 200));
+                }
+                if poll_started.elapsed() < FAST_PENDING_THRESHOLD {
+                    tokio::time::sleep(remaining(until).min(pending_pause)).await;
+                    pending_pause = pending_pause.saturating_mul(2).min(PENDING_BACKOFF_MAX);
+                } else {
+                    pending_pause = PENDING_BACKOFF_MIN;
                 }
             }
             404 => {

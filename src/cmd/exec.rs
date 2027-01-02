@@ -312,6 +312,8 @@ mod tests {
             ("n1_abc", "n1_abc"),
             ("https://handoff.whyknot.dev/v/n1_abc", "n1_abc"),
             ("https://handoff.whyknot.dev/v/n1_abc/", "n1_abc"),
+            ("https://handoff.whyknot.dev/v/n1_abc?tab=log#top", "n1_abc"),
+            ("n1_abc?tab=log#top", "n1_abc"),
             ("  n1_abc  ", "n1_abc"),
         ];
         for (input, want) in cases {
@@ -777,5 +779,88 @@ mod tests {
         drop(probe);
         let relay = format!("http://127.0.0.1:{port}");
         assert_eq!(exec(&strs(&["--relay", &relay, "n1_token", "sys.info"])), 1);
+    }
+
+    #[tokio::test]
+    async fn await_result_backs_off_on_immediate_pending_responses() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"status":"pending"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let relay = format!("http://{addr}");
+        let target = Awaited {
+            relay: &relay,
+            token: "n1_tok",
+            kind: "sys.info",
+            command_id: "c_pend",
+            unknown: UnknownId {
+                pause: Duration::from_millis(50),
+                give_up_after: Duration::from_secs(1),
+            },
+        };
+        let (_, status) = await_result(&target, Instant::now() + Duration::from_millis(450))
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let total_hits = hits.load(Ordering::SeqCst);
+        assert!(
+            total_hits <= 5,
+            "tight loop hit server {total_hits} times in 450ms"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_command_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = concat!(
+                "HTTP/1.1 302 Found\r\n",
+                "Location: https://evil.example/steal\r\n",
+                "Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let relay = format!("http://{addr}");
+        let payload = build_exec_payload("sys.info", &[], "").unwrap();
+        let (_, status) = run_command(
+            &relay,
+            "n1_tok",
+            &payload,
+            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 302);
+        server.abort();
     }
 }

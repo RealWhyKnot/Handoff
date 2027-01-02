@@ -1,6 +1,5 @@
 use super::exec::EXIT_USAGE;
-use super::exec_relay::client;
-use super::exec_relay::remaining;
+use super::exec_relay::{client, remaining, session_url};
 use super::exec_render::MAX_CELL;
 use super::exec_render::cell;
 use crate::capabilities::{self};
@@ -142,7 +141,13 @@ pub(super) fn describe(err: &reqwest::Error, method: &str, url: &str) -> String 
 }
 
 pub(super) async fn exec_list(relay: &str, token: &str, deadline: Instant) -> i32 {
-    let url = format!("{relay}/api/sessions/{token}/meta");
+    let url = match session_url(relay, &["api", "sessions", token, "meta"], &[]) {
+        Ok(url) => url,
+        Err(err) => {
+            crate::errln!("{err}");
+            return 1;
+        }
+    };
     let http = match client() {
         Ok(client) => client,
         Err(err) => {
