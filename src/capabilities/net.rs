@@ -233,11 +233,16 @@ try {
     }
     $out.connected = $true
     $stream = $tcp.GetStream()
+    $stream.ReadTimeout = $timeoutMs
+    $stream.WriteTimeout = $timeoutMs
     "#,
     r#"$ssl = New-Object System.Net.Security.SslStream($stream, $false, "#,
     r#"({ $true } -as [System.Net.Security.RemoteCertificateValidationCallback]))
     try {
-        $ssl.AuthenticateAsClient($host_target)
+        $authTask = $ssl.AuthenticateAsClientAsync($host_target)
+        if (-not $authTask.Wait($timeoutMs)) {
+            throw "tls handshake timed out after $timeoutMs ms"
+        }
         $out.handshake_ok = $true
         $cert = $ssl.RemoteCertificate
         if ($cert) {
@@ -588,7 +593,13 @@ mod tests {
         assert!(script.contains("$host_target = 'example.com'\n"));
         assert!(script.contains("$port_target = 443\n"));
         assert!(script.contains("$timeoutMs = 5000\n"));
+        assert!(script.contains("$stream.ReadTimeout = $timeoutMs"));
+        assert!(script.contains("$stream.WriteTimeout = $timeoutMs"));
+        assert!(script.contains("AuthenticateAsClientAsync"));
         assert!(!script.contains("@@"));
+        let mut router = Router::new();
+        register(&mut router);
+        assert!(router.spec_for("net.tls").unwrap().default_timeout_ms > 0);
     }
 
     #[test]

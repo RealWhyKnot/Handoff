@@ -47,6 +47,7 @@ const BLOCKED_V4: &[(Ipv4Addr, u8)] = &[
 
 const BLOCKED_V6: &[(Ipv6Addr, u8)] = &[
     (Ipv6Addr::UNSPECIFIED, 96),
+    (Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0), 96),
     (Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0), 48),
     (Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0), 64),
     (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 32),
@@ -341,9 +342,10 @@ fn is_redirect(code: u16) -> bool {
 async fn first_lookup(
     cancel: &CancellationToken,
     host: &str,
+    deadline: Instant,
     allow_private: bool,
 ) -> Result<Vec<IpAddr>, HandlerError> {
-    guard_lookup(cancel, host, None, allow_private)
+    guard_lookup(cancel, host, Some(deadline), allow_private)
         .await
         .map_err(|err| match err {
             GuardError::Lookup(message) => {
@@ -416,11 +418,11 @@ pub async fn run_curl(
     };
     let op = op_name(&http_method);
 
+    let deadline = Instant::now() + timeout;
     let mut cur = parse_go_url(url_str).map_err(HandlerError::plain)?;
     let host = hostname(&cur);
-    let mut addrs = first_lookup(cancel, &host, allow_private).await?;
+    let mut addrs = first_lookup(cancel, &host, deadline, allow_private).await?;
 
-    let deadline = Instant::now() + timeout;
     let mut hops = 0usize;
     let mut first = true;
     let mut referer: Option<String> = None;
@@ -474,6 +476,7 @@ pub async fn run_curl(
         if hops >= MAX_VIA {
             return Err(fail("too many redirects".to_string()));
         }
+        check_scheme(op, &next)?;
         let next_host = hostname(&next);
         match guard_lookup(cancel, &next_host, Some(deadline), allow_private).await {
             Ok(resolved) => addrs = resolved,
@@ -482,7 +485,6 @@ pub async fn run_curl(
                 return Err(fail(format!("redirect to private dest {ip}")));
             }
         }
-        check_scheme(op, &next)?;
         referer = referer_for(&cur, &next);
         cur = next;
         first = false;
@@ -600,6 +602,11 @@ mod tests {
             "/to-ftp" => b"HTTP/1.1 302 Found\r\nLocation: ftp://127.0.0.1/x\r\n\
                            Content-Length: 0\r\nConnection: close\r\n\r\n"
                 .to_vec(),
+            "/to-ftp-unresolvable" => {
+                b"HTTP/1.1 302 Found\r\nLocation: ftp://nonexistent-host.invalid/x\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec()
+            }
             _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
                    Connection: close\r\n\r\n"
                 .to_vec(),
@@ -694,6 +701,7 @@ mod tests {
         let mut router = Router::new();
         register(&mut router);
         assert_eq!(router.kinds(), vec!["net.curl"]);
+        assert!(router.spec_for("net.curl").unwrap().default_timeout_ms > 0);
     }
 
     #[test]
@@ -721,6 +729,8 @@ mod tests {
             "100.127.255.255",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:10.0.0.1",
             "0.1.2.3",
             "255.255.255.255",
             "240.0.0.1",
@@ -950,6 +960,18 @@ mod tests {
         assert_eq!(
             err.message,
             "Get \"ftp://127.0.0.1/x\": unsupported protocol scheme \"ftp\""
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_to_disallowed_scheme_fails_before_dns_lookup() {
+        let (port, _) = serve().await;
+        let err = fetch(port, "/to-ftp-unresolvable", "GET", CLIENT_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.message,
+            "Get \"ftp://nonexistent-host.invalid/x\": unsupported protocol scheme \"ftp\""
         );
     }
 
