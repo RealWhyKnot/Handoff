@@ -10,6 +10,45 @@ use crate::util;
 
 const MAX_ARG_VALUE_BYTES: usize = 512;
 
+const REDACTED_ARG_KEYS: &[&str] = &[
+    "content",
+    "data_base64",
+    "script",
+    "text",
+    "password",
+    "token",
+    "secret",
+    "api_key",
+    "apikey",
+    "authorization",
+    "headers",
+    "cookie",
+    "cookies",
+    "credential",
+    "credentials",
+    "private_key",
+    "passphrase",
+];
+
+fn sanitize_url_for_audit(raw: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(raw).ok()?;
+    let had_query = parsed.query().is_some();
+    let had_fragment = parsed.fragment().is_some();
+    let had_creds = !parsed.username().is_empty() || parsed.password().is_some();
+    if !had_query && !had_fragment && !had_creds {
+        return None;
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let mut text = parsed.to_string();
+    if had_query {
+        text.push_str("?<redacted>");
+    }
+    Some(text)
+}
+
 #[derive(Serialize, Default, Debug, Clone)]
 pub struct Entry {
     pub ts: String,
@@ -34,11 +73,17 @@ pub fn trim_args(args: &Map<String, Value>) -> Option<Map<String, Value>> {
     let mut out = Map::new();
     for (key, value) in args {
         let encoded = serde_json::to_string(value).unwrap_or_default();
-        if encoded.len() > MAX_ARG_VALUE_BYTES {
+        let lower_key = key.to_ascii_lowercase();
+        if REDACTED_ARG_KEYS.contains(&lower_key.as_str()) || encoded.len() > MAX_ARG_VALUE_BYTES {
             out.insert(
                 key.clone(),
                 Value::String(format!("<elided {} bytes>", encoded.len())),
             );
+        } else if lower_key == "url"
+            && let Some(raw_url) = value.as_str()
+            && let Some(sanitized) = sanitize_url_for_audit(raw_url)
+        {
+            out.insert(key.clone(), Value::String(sanitized));
         } else {
             out.insert(key.clone(), value.clone());
         }
@@ -48,13 +93,11 @@ pub fn trim_args(args: &Map<String, Value>) -> Option<Map<String, Value>> {
 
 #[must_use]
 pub fn default_dir() -> PathBuf {
-    let root = util::env_var("PROGRAMDATA");
-    let root = if root.is_empty() {
-        std::env::temp_dir()
-    } else {
-        PathBuf::from(root)
-    };
-    root.join("whyknot").join("handoff").join("audit")
+    util::user_cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("whyknot")
+        .join("handoff")
+        .join("audit")
 }
 
 struct Inner {
@@ -150,6 +193,39 @@ mod tests {
         assert_eq!(trimmed["path"], json!("C:\\x"));
         let note = trimmed["data_base64"].as_str().unwrap();
         assert!(note.starts_with("<elided "), "{note}");
+    }
+
+    #[test]
+    fn trim_args_redacts_short_secrets_and_url_query_params() {
+        let trimmed = trim_args(&args(json!({
+            "path": "C:\\notes.txt",
+            "script": "Write-Output $secret",
+            "content": "API_KEY=supersecret",
+            "data_base64": "aGk=",
+            "text": "clipboard secret",
+            "url": "https://user:pass@example.com/hook?token=abc#frag"
+        })))
+        .unwrap();
+        assert_eq!(trimmed["path"], json!("C:\\notes.txt"));
+        for key in ["script", "content", "data_base64", "text"] {
+            let value = trimmed[key].as_str().unwrap();
+            assert!(value.starts_with("<elided "), "{key} leaked: {value}");
+        }
+        let url = trimmed["url"].as_str().unwrap();
+        assert!(!url.contains("pass"), "{url}");
+        assert!(!url.contains("abc"), "{url}");
+        assert!(!url.contains("frag"), "{url}");
+    }
+
+    #[test]
+    fn default_dir_uses_per_user_cache_dir_not_programdata() {
+        let dir = default_dir();
+        let text = dir.display().to_string();
+        assert!(text.contains("whyknot"), "{text}");
+        assert!(text.ends_with("audit"), "{text}");
+        if let Some(cache) = util::user_cache_dir() {
+            assert!(dir.starts_with(cache), "{text}");
+        }
     }
 
     #[test]

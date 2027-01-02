@@ -147,7 +147,7 @@ function Add-Scope($name, $target) {
         $key = [string]$entry.Key
         ",
     r"if ($prefix -and -not $key.ToLowerInvariant().StartsWith($prefix.ToLowerInvariant())) { ",
-    r"return }
+    r"continue }
         $entries.Add([ordered]@{
             scope = $name
             name  = $key
@@ -415,9 +415,10 @@ pub fn env_script(args: &Args) -> Result<String, HandlerError> {
 
 async fn sys_env(ctx: Ctx, args: Args) -> CapResult {
     let script = env_script(&args)?;
-    run_pwsh_json(&ctx.cancel, &script)
+    let raw = run_pwsh_json(&ctx.cancel, &script)
         .await
-        .map_err(HandlerError::from)
+        .map_err(HandlerError::from)?;
+    Ok(super::sys_env::redact_env_result(raw))
 }
 
 pub fn resource_top_arg(args: &Args) -> i64 {
@@ -641,6 +642,11 @@ mod tests {
         assert!(script.contains("$scope = 'all'"));
         let script = env_script(&args(json!({"scope": ""}))).unwrap();
         assert!(script.contains("$scope = 'all'"));
+        assert!(
+            script.contains("continue }"),
+            "prefix filter must use continue, not return"
+        );
+        assert!(!script.contains("return }"));
     }
 
     #[test]

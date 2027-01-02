@@ -1,182 +1,31 @@
 use super::fs::err;
+use super::fs_guard_lists::{
+    AUTORUN_TREES, DOCKER_PLAIN_FILES, ENV_TEMPLATES, HANDOFF_TREE, PROTECTED_ROOTS, SECRET_DIRS,
+    SECRET_EXTENSIONS, SECRET_FILES, SECRET_PREFIXES, SECRET_TREES, SHELL_STARTUP_FILES,
+    SQLITE_SIDE_FILES, STARTUP_TREE, SYSTEM_ROOT_SUBTREES, SYSTEM_TREES,
+};
 use super::fs_path::local_path;
 use std::fs;
 use std::path::Path;
 
 use crate::dispatch::HandlerError;
 
-const SECRET_DIRS: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".azure",
-    ".gnupg",
-    ".kube",
-    ".password-store",
-];
-
-const SECRET_FILES: &[&str] = &[
-    "consolehost_history.txt",
-    "visual studio code host_history.txt",
-    ".bash_history",
-    ".zsh_history",
-    ".sh_history",
-    ".fish_history",
-    "fish_history",
-    ".python_history",
-    ".psql_history",
-    ".mysql_history",
-    ".sqlite_history",
-    ".node_repl_history",
-    ".rediscli_history",
-    ".lesshst",
-    ".irb_history",
-    ".gdb_history",
-    ".lftp_history",
-    ".git-credentials",
-    ".netrc",
-    "_netrc",
-    ".pgpass",
-    "pgpass.conf",
-    ".my.cnf",
-    ".npmrc",
-    ".pypirc",
-    ".boto",
-    ".s3cfg",
-    ".dockercfg",
-    ".vault-token",
-    "login data",
-    "login data for account",
-    "cookies",
-    "extension cookies",
-    "web data",
-    "account web data",
-    "local state",
-    "ya passman data",
-    "ya credit cards",
-    "cookies.txt",
-    "logins.json",
-    "logins-backup.json",
-    "key3.db",
-    "key4.db",
-    "cookies.sqlite",
-    "signons.sqlite",
-    "signedinuser.json",
-    "sessionstore.jsonlz4",
-    "sitemanager.xml",
-    "recentservers.xml",
-    "winscp.ini",
-    "confcons.xml",
-    "credentials.tfrc.json",
-    "application_default_credentials.json",
-    "access_tokens.db",
-    "credentials.db",
-    "c.pwd",
-    "launcher_accounts.json",
-    "launcher_accounts_microsoft_store.json",
-    "wallet.dat",
-    "unattend.xml",
-    "autounattend.xml",
-    "unattended.xml",
-    "sysprep.inf",
-    "sysprep.xml",
-    "id_rsa",
-    "id_dsa",
-    "id_ecdsa",
-    "id_ed25519",
-    "id_ecdsa_sk",
-    "id_ed25519_sk",
-    "hiberfil.sys",
-    "pagefile.sys",
-];
-
-const SQLITE_SIDE_FILES: &[&str] = &["-journal", "-wal", "-shm"];
-
-const SECRET_PREFIXES: &[&str] = &[
-    "ntuser.dat",
-    "usrclass.dat",
-    "swapfile.sys",
-    "ssh_host_",
-    "ssfn",
-    "launcher_msa_credentials",
-];
-
-const SECRET_EXTENSIONS: &[&str] = &[
-    ".kdbx",
-    ".kdb",
-    ".keyx",
-    ".pfx",
-    ".p12",
-    ".ppk",
-    ".jks",
-    ".keystore",
-    ".psafe3",
-    ".dpapi",
-    ".key",
-    ".pem",
-    ".ovpn",
-];
-
-const ENV_TEMPLATES: &[&str] = &["example", "sample", "template", "dist"];
-
-const DOCKER_PLAIN_FILES: &[&str] = &["daemon.json", "features.json"];
-
-const SECRET_TREES: &[&str] = &[
-    "/windows/system32/config/",
-    "/windows/system32/configstore/",
-    "/windows/system32/microsoft/protect/",
-    "/windows/repair/",
-    "/windows/ntds/",
-    "/programdata/microsoft/crypto/",
-    "/programdata/microsoft/vault/",
-    "/programdata/microsoft/wlansvc/profiles/",
-    "/users/all users/microsoft/crypto/",
-    "/users/all users/microsoft/vault/",
-    "/appdata/roaming/microsoft/credentials/",
-    "/appdata/local/microsoft/credentials/",
-    "/appdata/roaming/microsoft/protect/",
-    "/appdata/roaming/microsoft/vault/",
-    "/appdata/local/microsoft/vault/",
-    "/appdata/roaming/microsoft/crypto/",
-    "/appdata/roaming/microsoft/systemcertificates/my/",
-    "/appdata/local/microsoft/ngc/",
-    "/appdata/local/microsoft/tokenbroker/",
-    "/appdata/local/microsoft/identitycache/",
-    "/appdata/local/microsoft/oneauth/",
-    "/appdata/local/.identityservice/",
-    "/appdata/roaming/discord/local storage/",
-    "/local storage/",
-    "/indexeddb/",
-    "/telegram desktop/tdata/",
-    "/appdata/roaming/signal/config.json/",
-    "/appdata/roaming/signal/sql/",
-    "/sessionstore-backups/",
-    "/.config/gh/",
-    "/appdata/roaming/github cli/",
-    "/github-copilot/hosts.json/",
-    "/github-copilot/apps.json/",
-    "/gcloud/legacy_credentials/",
-    "/.cargo/credentials/",
-    "/.cargo/credentials.toml/",
-    "/.m2/settings-security.xml/",
-    "/composer/auth.json/",
-    "/appdata/roaming/bitwarden/data.json/",
-    "/appdata/local/1password/data/",
-    "/appdata/roaming/dashlane/profiles/",
-    "/appdata/local/steam/local.vdf/",
-    "/exodus/exodus.wallet/",
-    "/electrum/wallets/",
-];
-
 pub(crate) fn normalized_for_match(path: &str) -> String {
     let lower = path.replace('/', "\\").to_lowercase();
     let lower = lower
         .strip_prefix("\\\\?\\")
         .or_else(|| lower.strip_prefix("\\??\\"))
-        .unwrap_or(&lower)
-        .to_string();
-    let rest = match lower.as_bytes() {
-        [drive, b':', ..] if drive.is_ascii_alphabetic() => &lower[2..],
-        _ => lower.as_str(),
+        .or_else(|| lower.strip_prefix("\\\\.\\"))
+        .unwrap_or(&lower);
+    let rest = if let Some(after_vol) = lower.strip_prefix("volume{")
+        && let Some(close) = after_vol.find('}')
+    {
+        &after_vol[close + 1..]
+    } else {
+        match lower.as_bytes() {
+            [drive, b':', ..] if drive.is_ascii_alphabetic() => &lower[2..],
+            _ => lower,
+        }
     };
     let mut out = String::with_capacity(rest.len() + 1);
     for segment in rest.split('\\').filter(|segment| !segment.is_empty()) {
@@ -185,6 +34,11 @@ pub(crate) fn normalized_for_match(path: &str) -> String {
     }
     out.push('/');
     out
+}
+
+fn is_unc_extended(path: &str) -> bool {
+    let prefix = path.get(..8).unwrap_or_default();
+    prefix.eq_ignore_ascii_case("\\\\?\\unc\\") || prefix.eq_ignore_ascii_case("\\??\\unc\\")
 }
 
 type Env<'lookup> = &'lookup dyn Fn(&str) -> Option<String>;
@@ -279,9 +133,22 @@ pub(crate) fn guard_read_path(kind: &str, path: &str) -> Result<(), HandlerError
     if is_secret_path(path) {
         return Err(refuse());
     }
-    if let Ok(real) = fs::canonicalize(path) {
-        let real = real.to_string_lossy().into_owned();
-        if real.starts_with("\\\\?\\UNC\\") {
+    let real = match fs::canonicalize(path) {
+        Ok(real) => Some(real.to_string_lossy().into_owned()),
+        Err(io_err)
+            if io_err.kind() == std::io::ErrorKind::NotFound
+                && fs::symlink_metadata(path).is_err() =>
+        {
+            resolved_path(kind, path)?
+        }
+        Err(_) => {
+            return Err(err(format!(
+                "{kind}: can't tell where {path} leads, so it won't be read"
+            )));
+        }
+    };
+    if let Some(real) = real {
+        if is_unc_extended(&real) {
             return Err(err(format!(
                 "{kind}: {path} points to a network location, which is not allowed"
             )));
@@ -359,31 +226,6 @@ pub(crate) fn guard_delete_tree(path: &str) -> Result<(), HandlerError> {
     }
     Ok(())
 }
-
-const SYSTEM_TREES: &[&str] = &[
-    "/windows/system32/",
-    "/windows/syswow64/",
-    "/windows/sysnative/",
-    "/windows/tasks/",
-    "/program files/",
-    "/program files (x86)/",
-];
-
-const SYSTEM_ROOT_SUBTREES: &[&str] = &["system32/", "syswow64/", "sysnative/", "tasks/"];
-
-const STARTUP_TREE: &str = "/start menu/programs/startup/";
-
-const HANDOFF_TREE: &str = "/whyknot/handoff/";
-
-const AUTORUN_TREES: &[&str] = &[
-    "/appdata/local/microsoft/windowsapps/",
-    "/appdata/roaming/microsoft/word/startup/",
-    "/appdata/roaming/microsoft/excel/xlstart/",
-    "/appdata/roaming/microsoft/templates/",
-    "/appdata/roaming/microsoft/addins/",
-];
-
-const SHELL_STARTUP_FILES: &[&str] = &[".bashrc", ".bash_profile", ".bash_login", ".profile"];
 
 struct Rules {
     system: Vec<String>,
@@ -520,22 +362,13 @@ fn resolved_path(kind: &str, path: &str) -> Result<Option<String>, HandlerError>
         real.push(name);
     }
     let real = real.to_string_lossy().into_owned();
-    if real.starts_with("\\\\?\\UNC\\") {
+    if is_unc_extended(&real) {
         return Err(err(format!(
             "{kind}: {path} points to a network location, which is not allowed"
         )));
     }
     Ok(Some(real))
 }
-
-const PROTECTED_ROOTS: &[&str] = &[
-    "/",
-    "/users/",
-    "/programdata/",
-    "/windows/",
-    "/program files/",
-    "/program files (x86)/",
-];
 
 fn protected_roots(env: Env) -> Vec<String> {
     let mut roots: Vec<String> = PROTECTED_ROOTS
@@ -1072,5 +905,59 @@ mod tests {
             "{out:?}"
         );
         assert!(guard_delete_path(&target).is_ok());
+    }
+
+    #[test]
+    fn volume_guid_paths_do_not_bypass_secret_or_mutable_guards() {
+        let rules = rules(&fake_env(&[
+            ("SystemRoot", "C:\\Windows"),
+            ("ProgramData", "C:\\ProgramData"),
+        ]));
+        let vol = "\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}";
+        assert!(is_secret_path(&format!(
+            "{vol}\\Windows\\System32\\config\\SAM"
+        )));
+        assert!(
+            check_mutable(
+                &rules,
+                "fs.upload",
+                "C:\\mnt\\vol\\ProgramData\\ssh\\sshd_config",
+                &format!("{vol}\\ProgramData\\ssh\\sshd_config"),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            check_mutable(
+                &rules,
+                "fs.upload",
+                "C:\\mnt\\vol\\Windows\\System32\\cmd.exe",
+                &format!("{vol}\\Windows\\System32\\cmd.exe"),
+                false,
+            )
+            .is_err()
+        );
+        assert!(is_protected_root(&format!("{vol}\\")));
+    }
+
+    #[test]
+    fn unc_extended_prefix_check_is_case_insensitive() {
+        assert!(is_unc_extended("\\\\?\\UNC\\server\\share\\file"));
+        assert!(is_unc_extended("\\\\?\\unc\\server\\share\\file"));
+        assert!(is_unc_extended("\\??\\Unc\\server\\share\\file"));
+        assert!(!is_unc_extended("\\\\?\\C:\\temp\\file"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guard_read_path_fails_closed_on_dangling_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("vanished");
+        fs::create_dir(&target).unwrap();
+        let link = dir.path().join("dangling");
+        junction(&link, &target);
+        fs::remove_dir(&target).unwrap();
+        let err = guard_read_path("fs.read", &link.to_string_lossy()).unwrap_err();
+        assert!(err.message.contains("can't tell where"), "{}", err.message);
     }
 }
