@@ -9,8 +9,8 @@ use super::fs_meta::lstat;
 use super::fs_meta::stat;
 use super::fs_path::local_path;
 use super::fs_path::volume_len;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::Path;
 
 use serde_json::json;
@@ -195,6 +195,32 @@ fn upload_prepare(args: &crate::dispatch::Args) -> Result<Upload, HandlerError> 
     })
 }
 
+pub(crate) fn atomic_write_file(path: &str, data: &[u8]) -> Result<(), HandlerError> {
+    let target = Path::new(path);
+    let parent = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp_path = parent.join(format!(".handoff-{}.tmp", crate::util::unique_id("w")));
+    let write_res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .and_then(|mut file| {
+            file.write_all(data)?;
+            file.sync_all()
+        });
+    if let Err(io_err) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(path_err("open", path, &io_err));
+    }
+    if let Err(io_err) = fs::rename(&temp_path, target) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(path_err("open", path, &io_err));
+    }
+    Ok(())
+}
+
 fn upload_commit(up: Upload) -> CapResult {
     let path = up.path;
     if !up.overwrite && fs::metadata(&path).is_ok() {
@@ -208,7 +234,7 @@ fn upload_commit(up: Upload) -> CapResult {
             mkdir_all(&parent)?;
         }
     }
-    fs::write(&path, &up.data).map_err(|err| path_err("open", &path, &err))?;
+    atomic_write_file(&path, &up.data)?;
     Ok(json!({
         "path": path,
         "size": up.data.len(),
@@ -959,5 +985,30 @@ mod tests {
         assert_eq!(go_base64_decode("a$b=").unwrap_err(), 1);
         assert_eq!(go_base64_decode("aA=").unwrap_err(), 3);
         assert_eq!(go_base64_decode("YQ==").unwrap(), b"a");
+    }
+
+    #[test]
+    fn atomic_write_file_replaces_cleanly_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("note.txt");
+        let target_str = target.to_string_lossy().into_owned();
+
+        atomic_write_file(&target_str, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+
+        atomic_write_file(&target_str, b"second-content").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second-content");
+
+        let subdir = dir.path().join("already-a-dir");
+        fs::create_dir(&subdir).unwrap();
+        let err = atomic_write_file(&subdir.to_string_lossy(), b"nope").unwrap_err();
+        assert_ne!(err.message, "");
+
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".handoff-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 }

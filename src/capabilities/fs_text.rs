@@ -6,6 +6,7 @@ use super::fs::run_blocking;
 use super::fs::str_arg;
 use super::fs_guard::guard_write_path;
 use super::fs_path::local_path;
+use super::fs_write::atomic_write_file;
 use super::fs_write::mkdir_all;
 use super::fs_write::path_detail;
 use super::fs_write::shown_path;
@@ -133,8 +134,7 @@ fn fs_write_commit(prepared: &Prep) -> CapResult {
         file.write_all(&data)
             .map_err(|io_err| path_err("write", &prepared.path, &io_err))?;
     } else {
-        fs::write(&prepared.path, &data)
-            .map_err(|io_err| path_err("open", &prepared.path, &io_err))?;
+        atomic_write_file(&prepared.path, &data)?;
     }
 
     let info = fs::metadata(&prepared.path)
