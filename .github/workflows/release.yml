@@ -57,7 +57,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          ./scripts/fetch-picotool.ps1
+          $fetchArgs = @{
+            Version           = 'v2.3.1-0'
+            ExpectedSha256    = '68730be0813f8f35be2cca147cf7f1572662d5dcf0f5ba468e02a6dd9e85db2b'
+            ExpectedExeSha256 = '7c1bf5b49b3b1c3b8094ca300c9aac45d15d205adbc54fcc6d6d209f6f69e60d'
+          }
+          ./scripts/fetch-picotool.ps1 @fetchArgs
 
       - name: Build with embedded picotool
         shell: pwsh

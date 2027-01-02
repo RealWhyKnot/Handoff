@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
@@ -42,17 +43,43 @@ static EXTRACTED: Mutex<Extracted> = Mutex::new(Extracted {
     error: None,
 });
 
+fn default_extract_dir() -> PathBuf {
+    util::user_cache_dir().map_or_else(
+        || std::env::temp_dir().join("handoff"),
+        |dir| dir.join("whyknot").join("handoff").join("picotool"),
+    )
+}
+
+fn matches_file_sha256(path: &Path, expected_digest: &[u8]) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(existing) = fs::read(path) else {
+        return false;
+    };
+    Sha256::digest(&existing).as_slice() == expected_digest
+}
+
 fn extract_once() -> Result<PathBuf, String> {
     let mut state = EXTRACTED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(exe) = &state.path {
+    if DATA.is_empty() {
+        return Err("not embedded".to_string());
+    }
+    let expected = Sha256::digest(DATA);
+    if let Some(exe) = &state.path
+        && matches_file_sha256(exe, expected.as_slice())
+    {
         return Ok(exe.clone());
     }
     if let Some(err) = &state.error {
         return Err(err.clone());
     }
-    match extract(DATA, &std::env::temp_dir().join("handoff")) {
+    match extract(DATA, &default_extract_dir()) {
         Ok(exe) => {
             state.path = Some(exe.clone());
             Ok(exe)
@@ -65,7 +92,7 @@ fn extract_once() -> Result<PathBuf, String> {
     }
 }
 
-fn extract(data: &[u8], dir: &std::path::Path) -> Result<PathBuf, String> {
+fn extract(data: &[u8], dir: &Path) -> Result<PathBuf, String> {
     if data.is_empty() {
         return Err("not embedded".to_string());
     }
@@ -75,16 +102,30 @@ fn extract(data: &[u8], dir: &std::path::Path) -> Result<PathBuf, String> {
     let name = format!("picotool-{}.exe", hex(&sum[..6]));
     let out = dir.join(name);
 
-    if out.exists() {
+    if matches_file_sha256(&out, sum.as_slice()) {
         return Ok(out);
     }
-    let tmp = PathBuf::from(format!("{}.part", out.display()));
-    fs::write(&tmp, data).map_err(|err| format!("write {}: {err}", tmp.display()))?;
+    let tmp = dir.join(format!("picotool-{}.part", util::unique_id("p")));
+    let write_res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(data)?;
+            file.sync_all()
+        });
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {err}", tmp.display()));
+    }
     if let Err(err) = fs::rename(&tmp, &out) {
         let _ = fs::remove_file(&tmp);
-        if !out.exists() {
-            return Err(err.to_string());
+        if !matches_file_sha256(&out, sum.as_slice()) {
+            return Err(format!("install {}: {err}", out.display()));
         }
+    }
+    if !matches_file_sha256(&out, sum.as_slice()) {
+        return Err(format!("verify {}: sha256 mismatch", out.display()));
     }
     Ok(out)
 }
@@ -130,5 +171,18 @@ mod tests {
     #[test]
     fn default_builds_report_not_embedded() {
         assert!(!embedded());
+    }
+
+    #[test]
+    fn extract_replaces_tampered_existing_file_on_sha256_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = b"real-picotool-binary";
+        let sum = Sha256::digest(good);
+        let target = dir.path().join(format!("picotool-{}.exe", hex(&sum[..6])));
+        fs::write(&target, b"tampered-malware").unwrap();
+
+        let extracted = extract(good, dir.path()).unwrap();
+        assert_eq!(extracted, target);
+        assert_eq!(fs::read(&extracted).unwrap(), good);
     }
 }
