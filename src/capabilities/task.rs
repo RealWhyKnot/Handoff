@@ -59,7 +59,7 @@ $results = $tasks |
             "#,
     r#"next_run    = if ($info -and $info.NextRunTime) { "#,
     r#"$info.NextRunTime.ToUniversalTime().ToString("o") } else { $null }
-            last_result = if ($info) { [int]$info.LastTaskResult } else { $null }
+            last_result = if ($info -and $null -ne $info.LastTaskResult) { [int64]$info.LastTaskResult } else { $null }
             triggers    = $triggers
             actions     = $actions
         }
@@ -174,6 +174,8 @@ mod tests {
         let script = list_script(&Args::new()).unwrap();
         assert!(script.contains("$state  = 'all'"));
         assert!(script.contains("$max    = 300"));
+        assert!(script.contains("[int64]$info.LastTaskResult"));
+        assert!(!script.contains("[int]$info.LastTaskResult"));
         assert!(!script.contains("@@"));
     }
 }

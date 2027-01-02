@@ -204,20 +204,30 @@ pub async fn capture_screen(
 ) -> Result<Screenshot, HandlerError> {
     use super::pwsh::run_pwsh;
 
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let dir = std::env::temp_dir().join(format!("handoff-shot-{}-{nanos}", std::process::id()));
-    std::fs::create_dir(&dir).map_err(|err| HandlerError::plain(err.to_string()))?;
+    let dir = std::env::temp_dir().join(format!("handoff-{}", crate::util::unique_id("shot")));
+    let dir_to_create = dir.clone();
+    tokio::task::spawn_blocking(move || std::fs::create_dir(&dir_to_create))
+        .await
+        .map_err(|err| HandlerError::plain(format!("sys.screenshot: temp dir task failed: {err}")))?
+        .map_err(|err| HandlerError::plain(err.to_string()))?;
     let dir = TempDir(dir);
     let out = dir.0.join("capture.png");
 
     let stdout = run_pwsh(cancel, &screenshot_script(&out.to_string_lossy(), opts)).await?;
 
-    let mut data = read_captured_file(&out)?;
-    if opts.format == "jpeg" {
-        data = png_to_jpeg(&data, opts.quality)?;
-    }
+    let format = opts.format.clone();
+    let quality = opts.quality;
+    let out_for_read = out.clone();
+    let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, HandlerError> {
+        let raw = read_captured_file(&out_for_read)?;
+        if format == "jpeg" {
+            png_to_jpeg(&raw, quality)
+        } else {
+            Ok(raw)
+        }
+    })
+    .await
+    .map_err(|err| HandlerError::plain(format!("sys.screenshot: encode task failed: {err}")))??;
 
     let mut shot = Screenshot {
         data,
@@ -246,9 +256,14 @@ fn read_captured_file(path: &std::path::Path) -> Result<Vec<u8>, HandlerError> {
 }
 
 #[cfg(windows)]
-const SCRIPT: &str = r#"
+const SCRIPT: &str = concat!(
+    r#"
+Add-Type -Namespace HandoffDpi -Name Native -MemberDefinition "#,
+    r#"'[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
+[void][HandoffDpi.Native]::SetProcessDPIAware()
 Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Windows.Forms"#,
+    r#"
 
 $display = @@DISPLAY@@
 if ($display -lt 0) {
@@ -284,7 +299,8 @@ $bmp.Save(@@OUT@@, [System.Drawing.Imaging.ImageFormat]::Png)
 
 Write-Output ("" + $bmp.Width + "x" + $bmp.Height + "x" + $scaled)
 $bmp.Dispose()
-"#;
+"#,
+);
 
 #[cfg(windows)]
 #[must_use]
@@ -520,6 +536,7 @@ mod tests {
         assert!(script.contains("$display = -1"));
         assert!(script.contains("$maxWidth = 800"));
         assert!(script.contains("'C:\\a''b\\c.png'"));
+        assert!(script.contains("SetProcessDPIAware()"));
         assert!(!script.contains("@@"));
     }
 
