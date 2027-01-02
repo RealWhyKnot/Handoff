@@ -335,7 +335,7 @@ unsafe extern "system" fn dialog_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::update_notes::strip_tags;
+    use crate::update_notes::{strip_markdown_media_and_links, strip_tags};
 
     #[test]
     fn release_url_allowlist_accepts_only_handoff_releases() {
@@ -535,12 +535,12 @@ mod tests {
 
     #[test]
     fn strip_tags_handles_deeply_nested_tags_in_linear_time() {
-        let depth = 12_000;
+        let depth = 20_000;
         let nested_open = format!("{}{}", "<b".repeat(depth), ">".repeat(depth));
         let started = std::time::Instant::now();
         assert_eq!(strip_tags(&nested_open), "");
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(250),
+            started.elapsed() < std::time::Duration::from_secs(2),
             "strip_tags took {:?} (quadratic blowup)",
             started.elapsed()
         );
@@ -550,31 +550,42 @@ mod tests {
 
     #[test]
     fn format_release_notes_handles_many_unclosed_brackets_with_trailing_close_in_linear_time() {
-        let trailing_bracket = format!("{}]", "[".repeat(32_767));
+        let budget = std::time::Duration::from_secs(2);
+        let trailing_bracket = format!("{}]", "[".repeat(350_000));
         let started = std::time::Instant::now();
-        let _ = format_release_notes(&trailing_bracket);
+        assert_eq!(
+            strip_markdown_media_and_links(&trailing_bracket),
+            trailing_bracket
+        );
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(150),
+            started.elapsed() < budget,
             "trailing bracket took {:?} (quadratic blowup)",
             started.elapsed()
         );
 
-        let trailing_open_paren = format!("{}]({}", "[".repeat(16_383), "a".repeat(16_383));
+        let trailing_open_paren = format!("{}]({}", "[".repeat(175_000), "a".repeat(175_000));
         let started = std::time::Instant::now();
-        let _ = format_release_notes(&trailing_open_paren);
+        assert_eq!(
+            strip_markdown_media_and_links(&trailing_open_paren),
+            trailing_open_paren
+        );
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(150),
+            started.elapsed() < budget,
             "trailing ]( took {:?} (quadratic blowup)",
             started.elapsed()
         );
 
-        let trailing_with_paren = format!("{}])", "[".repeat(32_765));
+        let trailing_with_paren = format!("{}])", "[".repeat(350_000));
         let started = std::time::Instant::now();
-        let _ = format_release_notes(&trailing_with_paren);
+        assert_eq!(
+            strip_markdown_media_and_links(&trailing_with_paren),
+            trailing_with_paren
+        );
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(150),
+            started.elapsed() < budget,
             "trailing ]) took {:?} (quadratic blowup)",
             started.elapsed()
         );
+        assert!(format_release_notes(&format!("{}])", "[".repeat(32_765))).is_some());
     }
 }

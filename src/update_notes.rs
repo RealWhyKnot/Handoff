@@ -74,7 +74,7 @@ fn parse_bracket_paren<'text>(
     Some((close_paren + 1, &text[inner..close_bracket]))
 }
 
-fn strip_markdown_media_and_links(text: &str) -> String {
+pub(crate) fn strip_markdown_media_and_links(text: &str) -> String {
     let bytes = text.as_bytes();
     if !bytes.contains(&b'[') || !bytes.contains(&b']') || !bytes.contains(&b')') {
         return text.to_owned();
