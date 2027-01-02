@@ -5,6 +5,7 @@ use super::dialog_layout::layout;
 use super::dialog_layout::rect;
 use super::dialog_proc::State;
 use super::dialog_proc::proc_;
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -12,10 +13,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DestroyWindow, DispatchMessageW, EnumThreadWindows,
-    GetMessageW, IDC_ARROW, IDNO, IDYES, IsDialogMessageW, LoadCursorW, MB_ICONWARNING,
-    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, MessageBoxW, PostMessageW, RegisterClassExW,
-    SetForegroundWindow, TranslateMessage, WM_COMMAND, WM_USER, WNDCLASSEXW, WS_EX_DLGMODALFRAME,
-    WS_EX_TOPMOST, WS_VISIBLE,
+    GWLP_USERDATA, GetMessageW, IDC_ARROW, IDNO, IDYES, IsDialogMessageW, LoadCursorW,
+    MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, MessageBoxW, PostMessageW,
+    RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, TranslateMessage, WM_COMMAND,
+    WM_USER, WNDCLASSEXW, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_VISIBLE,
 };
 use windows::core::{BOOL, HSTRING, w};
 
@@ -66,11 +67,12 @@ impl Default for Options {
     }
 }
 
-fn pump(hwnd: HWND, state: *const State) {
+fn pump(hwnd: HWND, state: *const RefCell<State>) {
     let mut msg = MSG::default();
     loop {
-        // SAFETY: state is still allocated, and the window procedure only runs on this thread.
-        if unsafe { (*state).done } {
+        // SAFETY: state is allocated on this thread and the borrow drops before message dispatch.
+        let done = unsafe { (*state).borrow().done };
+        if done {
             break;
         }
         // SAFETY: msg is a live MSG the call fills in.
@@ -88,7 +90,7 @@ fn pump(hwnd: HWND, state: *const State) {
     }
 }
 
-fn initial_state(layout_result: Layout, fonts: &Fonts, options: &Options) -> *mut State {
+fn initial_state(layout_result: Layout, fonts: &Fonts, options: &Options) -> *mut RefCell<State> {
     // SAFETY: CreateSolidBrush takes a colour only; State's Drop deletes the brushes.
     let (white, band, line) = unsafe {
         (
@@ -97,7 +99,7 @@ fn initial_state(layout_result: Layout, fonts: &Fonts, options: &Options) -> *mu
             CreateSolidBrush(DIVIDER_LINE),
         )
     };
-    Box::into_raw(Box::new(State {
+    Box::into_raw(Box::new(RefCell::new(State {
         children: layout_result.children,
         statics: Vec::new(),
         band_top: layout_result.band_top,
@@ -117,7 +119,7 @@ fn initial_state(layout_result: Layout, fonts: &Fonts, options: &Options) -> *mu
         white,
         band,
         line,
-    }))
+    })))
 }
 
 pub fn show(req: &Request, opts: &Options) -> Result<Answer, ConsentError> {
@@ -186,16 +188,25 @@ pub fn show(req: &Request, opts: &Options) -> Result<Answer, ConsentError> {
         }
     }
     pump(hwnd, state);
-    // SAFETY: state is still allocated, and the window procedure only runs on this thread.
-    if !unsafe { (*state).done } {
-        // SAFETY: state is still allocated and hwnd is still open, since done was false.
+    let needs_destroy = {
+        // SAFETY: state is live on this thread and no RefCell borrow is active after pump returns.
+        let mut st = unsafe { (*state).borrow_mut() };
+        if st.done {
+            false
+        } else {
+            st.done = true;
+            true
+        }
+    };
+    if needs_destroy {
+        // SAFETY: no borrow of state is active while detaching userdata and destroying hwnd.
         unsafe {
-            (*state).done = true;
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
         }
     }
-    // SAFETY: state came from Box::into_raw above and the window that used it is destroyed.
-    let state = unsafe { Box::from_raw(state) };
+    // SAFETY: state came from Box::into_raw above and hwnd has detached userdata and closed.
+    let state = unsafe { Box::from_raw(state) }.into_inner();
     if state.was_withdrawn {
         return Err(ConsentError::Cancelled);
     }
