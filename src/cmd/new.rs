@@ -14,7 +14,6 @@ pub use super::new_jobs::Jobs;
 pub use super::new_reconnect::ReconnectBackoff;
 use super::new_reconnect::reconnect_bridge;
 pub use super::new_reconnect::sleep_cancel;
-use super::summary::describe_args;
 use super::update::{manual_download_url, original_cli_args};
 use crate::audit::Logger;
 use crate::consent::{self};
@@ -580,18 +579,7 @@ async fn recv_step(
         return true;
     }
 
-    let view = describe_args(&cmd.extras);
-    let num = jobs.board.begin(&cmd.id, &cmd.kind);
-    tracing::info!("command number sid={sid} id={} num={num}", cmd.id);
-    let label = jobs.board.label(&cmd.kind);
-    console::lines(&host::command_lines(
-        num,
-        label.as_deref(),
-        &cmd.kind,
-        &view,
-        console::body_width(),
-    ));
-    jobs.start(cmd, num);
+    let _ = jobs.dispatch(cmd);
     true
 }
 
@@ -733,6 +721,49 @@ mod tests {
         assert_eq!(jobs.active_count(), 0);
         session.cancel();
         assert!(!stepping.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn duplicate_active_command_does_not_leak_board_running_or_stats() {
+        let mut router = Router::new();
+        router.register(
+            "test.slow",
+            handler(|ctx: crate::dispatch::Ctx, _| async move {
+                ctx.cancel.cancelled().await;
+                Err(crate::dispatch::HandlerError::plain("cancelled"))
+            }),
+        );
+        let board = Arc::new(Board::new("http://x/v/n1_a", false));
+        let jobs = Jobs::new(
+            CancellationToken::new(),
+            "s_test".to_string(),
+            Arc::new(router),
+            Bridge::offline(),
+            None,
+            Arc::clone(&board),
+        );
+        let first = relay::Command {
+            id: "c_dup".to_string(),
+            kind: "test.slow".to_string(),
+            timeout_ms: 0,
+            extras: Map::new(),
+        };
+        let duplicate = first.clone();
+
+        assert!(jobs.dispatch(first));
+        assert!(!jobs.dispatch(duplicate));
+
+        assert_eq!(jobs.active_count(), 1);
+        assert_eq!(board.running().len(), 1);
+        assert_eq!(board.stats().run, 1);
+
+        assert!(jobs.cancel("c_dup"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while jobs.active_count() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(jobs.active_count(), 0);
+        assert!(board.running().is_empty());
     }
 
     #[tokio::test]

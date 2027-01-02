@@ -1,18 +1,20 @@
 use super::host::{self, Board, Ending, tag};
 use super::new_progress::PROGRESS_DRAIN;
 use super::new_progress::progress_forwarder;
-use super::summary::summarize_result;
+use super::summary::{describe_args, summarize_result};
 use crate::audit::{self, Logger};
 use crate::consent::{Decision, category_for};
 use crate::console::{self, human_duration, plain_error};
 use crate::dispatch::{CommandConsent, Ctx, Outcome, Router};
 use crate::relay::{Bridge, Command, Delivery};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+
+static NEXT_JOB_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct Jobs {
@@ -28,6 +30,7 @@ pub struct Jobs {
 
 #[derive(Clone)]
 struct Running {
+    instance: u64,
     token: CancellationToken,
     connection_lost: Arc<AtomicBool>,
 }
@@ -46,15 +49,23 @@ const CONNECTION_LOST: &str =
 struct ActiveGuard {
     active: Arc<Mutex<HashMap<String, Running>>>,
     id: String,
+    instance: u64,
     token: CancellationToken,
 }
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.active
+        let mut active = self
+            .active
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active
+            .get(&self.id)
+            .is_some_and(|entry| entry.instance == self.instance)
+        {
+            active.remove(&self.id);
+        }
+        drop(active);
         self.token.cancel();
     }
 }
@@ -121,21 +132,69 @@ impl Jobs {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub fn start(&self, cmd: Command, num: usize) {
-        let running = self.register(&cmd.id);
+    #[must_use]
+    pub fn dispatch(&self, cmd: Command) -> bool {
+        self.try_start(cmd, |claimed| {
+            let view = describe_args(&claimed.extras);
+            let num = self.board.begin(&claimed.id, &claimed.kind);
+            tracing::info!(
+                "command number sid={} id={} num={num}",
+                self.sid,
+                claimed.id
+            );
+            let label = self.board.label(&claimed.kind);
+            console::lines(&host::command_lines(
+                num,
+                label.as_deref(),
+                &claimed.kind,
+                &view,
+                console::body_width(),
+            ));
+            num
+        })
+    }
+
+    pub fn try_start(&self, cmd: Command, on_claim: impl FnOnce(&Command) -> usize) -> bool {
+        let Some(running) = self.try_register(&cmd.id) else {
+            tracing::warn!(
+                "ignoring duplicate active command sid={} id={}",
+                self.sid,
+                cmd.id
+            );
+            return false;
+        };
+        let num = on_claim(&cmd);
         let jobs = self.clone();
         tokio::spawn(async move {
             jobs.run(&cmd, num, running).await;
         });
+        true
     }
 
-    fn register(&self, id: &str) -> Running {
+    #[cfg(test)]
+    pub fn start(&self, cmd: Command, num: usize) {
+        let _ = self.try_start(cmd, |_| num);
+    }
+
+    fn try_register(&self, id: &str) -> Option<Running> {
+        let mut active = self.active();
+        if active.contains_key(id) {
+            return None;
+        }
         let running = Running {
+            instance: NEXT_JOB_INSTANCE.fetch_add(1, Ordering::Relaxed),
             token: self.root.child_token(),
             connection_lost: Arc::new(AtomicBool::new(false)),
         };
-        self.active().insert(id.to_string(), running.clone());
-        running
+        active.insert(id.to_string(), running.clone());
+        drop(active);
+        Some(running)
+    }
+
+    #[cfg(test)]
+    fn register(&self, id: &str) -> Running {
+        self.try_register(id)
+            .expect("test command id should not already be active")
     }
 
     async fn run(&self, cmd: &Command, num: usize, running: Running) -> (Outcome, Ending, String) {
@@ -143,6 +202,7 @@ impl Jobs {
         let _guard = ActiveGuard {
             active: Arc::clone(&self.active),
             id: cmd.id.clone(),
+            instance: running.instance,
             token: token.clone(),
         };
 
@@ -539,5 +599,46 @@ mod tests {
             why_stopped(&mut out, 30_000, StopCause::Helper),
             "The helper stopped it."
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn duplicate_active_command_id_does_not_orphan_running_job() {
+        let mut router = Router::new();
+        router.register(
+            "test.slow",
+            handler(|ctx: Ctx, _| async move {
+                ctx.cancel.cancelled().await;
+                Err(crate::dispatch::HandlerError::plain("cancelled"))
+            }),
+        );
+        router.register(
+            "test.fast",
+            handler(|_, _| async move { Ok(Value::String("fast".to_string())) }),
+        );
+        let jobs = jobs_with(router);
+        let slow = Command {
+            id: "c_dup".to_string(),
+            kind: "test.slow".to_string(),
+            timeout_ms: 0,
+            extras: Map::new(),
+        };
+        let fast = Command {
+            id: "c_dup".to_string(),
+            kind: "test.fast".to_string(),
+            timeout_ms: 0,
+            extras: Map::new(),
+        };
+        jobs.start(slow, 1);
+        assert_eq!(jobs.active_count(), 1);
+        jobs.start(fast, 2);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(jobs.active_count(), 1);
+        assert!(jobs.cancel("c_dup"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while jobs.active_count() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(jobs.active_count(), 0);
     }
 }
