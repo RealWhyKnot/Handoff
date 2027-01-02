@@ -1,8 +1,9 @@
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use url::{Host, Url};
 
 use crate::cmd::version::{compare_versions, parse_version};
 use crate::util;
@@ -138,6 +139,37 @@ pub fn manual_download_url(relay: &str) -> String {
 }
 
 #[must_use]
+pub fn is_loopback_url(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(Host::Ipv6(addr)) => {
+            addr.is_loopback() || addr.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        None => false,
+    }
+}
+
+pub fn validate_update_url(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|err| format!("invalid update URL: {err}"))?;
+    if parsed.host().is_none() {
+        return Err("update URL is missing a host".to_owned());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("update URL must not contain credentials".to_owned());
+    }
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if is_loopback_url(&parsed) => Ok(parsed),
+        "http" => Err(format!(
+            "update URL must use https for non-loopback hosts: {trimmed}"
+        )),
+        other => Err(format!("update URL uses unsupported scheme {other}")),
+    }
+}
+
+#[must_use]
 pub fn is_allowed_download_url(url: &str) -> bool {
     is_allowed_download_url_with_prefix(url, RELEASES_DOWNLOAD_PREFIX)
 }
@@ -185,10 +217,15 @@ pub fn resolve_binary_url_with_prefix(
     download_prefix: &str,
 ) -> Result<String, String> {
     match channel {
-        UpdateChannel::Stable => Ok(manual_download_url(relay)),
+        UpdateChannel::Stable => {
+            let url = manual_download_url(relay);
+            let _ = validate_update_url(&url)?;
+            Ok(url)
+        }
         UpdateChannel::Beta => {
             let url = manifest.url.trim();
             if is_allowed_download_url_with_prefix(url, download_prefix) {
+                let _ = validate_update_url(url)?;
                 Ok(url.to_owned())
             } else {
                 Err(format!("disallowed download URL: {url}"))
@@ -445,14 +482,25 @@ impl UpdateStateStore {
                 "could not resolve update state directory",
             ));
         };
-        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        let mut temp_os = path.as_os_str().to_owned();
-        temp_os.push(".new");
-        let temp_path = PathBuf::from(temp_os);
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let temp_path = parent.join(format!(".update-state.{}.tmp", util::unique_id("s")));
         let payload = serde_json::to_vec(state).map_err(io::Error::other)?;
-        fs::write(&temp_path, payload)?;
+        let write_result = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .and_then(|mut file| {
+                file.write_all(&payload)?;
+                file.sync_all()
+            });
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
         if let Err(error) = fs::rename(&temp_path, path) {
             let _ = fs::remove_file(&temp_path);
             return Err(error);

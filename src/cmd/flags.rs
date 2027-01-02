@@ -138,6 +138,8 @@ impl Parsed {
         self.values
             .get(key)
             .and_then(|values| values.last())
+            .map(String::as_str)
+            .or_else(|| self.defaults.get(key).copied())
             .is_some_and(|value| parse_go_bool(value).unwrap_or(false))
     }
 
@@ -782,5 +784,19 @@ mod tests {
             err,
             FlagError::Message("invalid value \"soon\" for flag -timeout: parse error".to_string())
         );
+    }
+
+    #[test]
+    fn boolean_flag_honors_true_default() {
+        let extra = [Def {
+            name: "enabled",
+            key: "enabled",
+            kind: Kind::Bool,
+            usage: "enabled by default",
+            default: "true",
+        }];
+        let set = FlagSet::new("t", &extra);
+        let parsed = set.parse(&[]).unwrap();
+        assert!(parsed.boolean("enabled"));
     }
 }

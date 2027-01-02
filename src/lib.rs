@@ -19,6 +19,7 @@ pub mod supportlog;
 #[cfg(windows)]
 pub mod ui_tokens;
 pub mod update_dialog;
+mod update_notes;
 pub mod update_prompt;
 pub mod update_state;
 pub mod util;

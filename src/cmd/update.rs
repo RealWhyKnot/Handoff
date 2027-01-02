@@ -8,6 +8,8 @@ use futures_util::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 
 use super::flags::{Def, FlagError, Options, parse_options};
+use super::update_http::update_client;
+pub use super::update_http::{MAX_DOWNLOAD_BYTES, MAX_MANIFEST_BYTES};
 use crate::console::human_duration;
 #[cfg(windows)]
 pub use crate::update_prompt::CREATE_NEW_CONSOLE_FLAG;
@@ -19,12 +21,12 @@ use crate::update_state::{
     GITHUB_API_BASE, GITHUB_RELEASES_PATH, GitHubRelease, RELEASES_DOWNLOAD_PREFIX,
     ReleaseManifestSource, UpdateChannel, UpdateStateStore, pick_highest_release,
     resolve_binary_url, resolve_binary_url_with_prefix, select_release_source, should_update,
+    validate_update_url,
 };
 pub use crate::update_state::{
     VersionCheck, VersionManifest, check_version, manual_download_url, part_exe_path,
     staged_exe_path,
 };
-use crate::util;
 
 pub const NO_UPDATE_CHECK_ENV: &str = "HANDOFF_NO_UPDATE_CHECK";
 pub const QUICK_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
@@ -127,7 +129,6 @@ pub fn relaunch_args_from(raw: &[OsString]) -> Vec<OsString> {
     out
 }
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_IDLE: Duration = Duration::from_secs(30);
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
 const NO_CHECKSUM: &str = concat!(
@@ -135,32 +136,43 @@ const NO_CHECKSUM: &str = concat!(
     "so Handoff won't install a download it can't verify"
 );
 
-fn client() -> Result<reqwest::Client, String> {
-    util::install_crypto_provider();
-    reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_IDLE)
-        .user_agent(format!("Handoff/{}", crate::VERSION))
-        .build()
-        .map_err(|err| format!("build the HTTP client: {err}"))
-}
-
 async fn fetch_bytes(url: &str, timeout: Duration, github_api: bool) -> Result<Vec<u8>, String> {
-    let mut request = client()?.get(url).timeout(timeout);
+    let _ = validate_update_url(url)?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut request = update_client()?.get(url).timeout(timeout);
     if github_api {
         request = request.header("Accept", "application/vnd.github+json");
     }
-    let resp = request
+    let mut resp = request
         .send()
         .await
         .map_err(|err| format!("fetch the update manifest: {err}"))?;
     if resp.status().as_u16() != 200 {
         return Err(format!("manifest fetch: {}", resp.status().as_u16()));
     }
-    resp.bytes()
-        .await
-        .map(|bytes| bytes.to_vec())
-        .map_err(|err| format!("read the update manifest: {err}"))
+    let max_u64 = u64::try_from(MAX_MANIFEST_BYTES).unwrap_or(u64::MAX);
+    if resp.content_length().is_some_and(|len| len > max_u64) {
+        return Err(format!(
+            "update manifest exceeds maximum size limit ({MAX_MANIFEST_BYTES} bytes)"
+        ));
+    }
+    let mut out = Vec::new();
+    loop {
+        let next = tokio::time::timeout_at(deadline, resp.chunk())
+            .await
+            .map_err(|_elapsed| "read the update manifest: timed out".to_owned())?
+            .map_err(|err| format!("read the update manifest: {err}"))?;
+        let Some(chunk) = next else {
+            break;
+        };
+        if out.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+            return Err(format!(
+                "update manifest exceeds maximum size limit ({MAX_MANIFEST_BYTES} bytes)"
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 pub async fn fetch_manifest_with_timeout(
@@ -227,13 +239,22 @@ pub async fn download_verified(url: &str, sha256_hex: &str, dst: &Path) -> Resul
     if expected.is_empty() {
         return Err(NO_CHECKSUM.to_string());
     }
-    let resp = client()?
+    let _ = validate_update_url(url)?;
+    let resp = update_client()?
         .get(url)
         .send()
         .await
         .map_err(|err| format!("download the update: {err}"))?;
     if resp.status().as_u16() != 200 {
         return Err(resp.status().as_u16().to_string());
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_DOWNLOAD_BYTES)
+    {
+        return Err(format!(
+            "download the update: file exceeds maximum size limit ({MAX_DOWNLOAD_BYTES} bytes)"
+        ));
     }
     let body = futures_util::stream::unfold(resp, |mut resp| async move {
         match resp.chunk().await {
@@ -242,7 +263,7 @@ pub async fn download_verified(url: &str, sha256_hex: &str, dst: &Path) -> Resul
             Err(err) => Some((Err(err), resp)),
         }
     });
-    save_verified(body, expected, dst, READ_IDLE).await
+    save_verified(body, expected, dst, READ_IDLE, MAX_DOWNLOAD_BYTES).await
 }
 
 pub async fn stage_verified_download_with_prefix(
@@ -290,6 +311,7 @@ async fn save_verified<BodyStream, Chunk, Err>(
     expected: &str,
     dst: &Path,
     idle: Duration,
+    max_bytes: u64,
 ) -> Result<(), String>
 where
     BodyStream: Stream<Item = Result<Chunk, Err>>,
@@ -315,10 +337,18 @@ where
         };
         let chunk = chunk.map_err(|err| format!("download the update: {err}"))?;
         let bytes = chunk.as_ref();
+        let chunk_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if written.saturating_add(chunk_len) > max_bytes {
+            drop(file);
+            let _ = std::fs::remove_file(dst);
+            return Err(format!(
+                "download the update: file exceeds maximum size limit ({max_bytes} bytes)"
+            ));
+        }
         file.write_all(bytes)
             .map_err(|err| format!("write {}: {err}", dst.display()))?;
         hasher.update(bytes);
-        written += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        written += chunk_len;
     }
     file.flush()
         .map_err(|err| format!("write {}: {err}", dst.display()))?;
@@ -670,7 +700,16 @@ mod tests {
         let save = tokio::spawn({
             let dst = dst.clone();
             let expected = sha_of(&whole);
-            async move { save_verified(channel_body(receiver), &expected, &dst, READ_IDLE).await }
+            async move {
+                save_verified(
+                    channel_body(receiver),
+                    &expected,
+                    &dst,
+                    READ_IDLE,
+                    MAX_DOWNLOAD_BYTES,
+                )
+                .await
+            }
         });
         let started = tokio::time::Instant::now();
         for piece in pieces {
@@ -690,9 +729,15 @@ mod tests {
         let (sender, receiver) = mpsc::channel(1);
         sender.send(vec![1; 16]).await.unwrap();
         let started = tokio::time::Instant::now();
-        let err = save_verified(channel_body(receiver), &sha_of(b"x"), &dst, READ_IDLE)
-            .await
-            .unwrap_err();
+        let err = save_verified(
+            channel_body(receiver),
+            &sha_of(b"x"),
+            &dst,
+            READ_IDLE,
+            MAX_DOWNLOAD_BYTES,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err, "download the update: no data for 30 s, giving up");
         let waited = started.elapsed();
         assert!(waited >= READ_IDLE && waited < READ_IDLE + Duration::from_secs(1));
@@ -704,13 +749,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dst = dir.path().join("handoff.exe.new");
         let body = stream::iter([Ok::<_, Infallible>(b"new build".to_vec())]);
-        let err = save_verified(body, &sha_of(b"other build"), &dst, READ_IDLE)
-            .await
-            .unwrap_err();
+        let err = save_verified(
+            body,
+            &sha_of(b"other build"),
+            &dst,
+            READ_IDLE,
+            MAX_DOWNLOAD_BYTES,
+        )
+        .await
+        .unwrap_err();
         assert!(err.starts_with("sha256 mismatch"), "{err}");
         let body = stream::iter([Ok::<_, Infallible>(b"new build".to_vec())]);
         let upper = sha_of(b"new build").to_uppercase();
-        save_verified(body, &upper, &dst, READ_IDLE).await.unwrap();
+        save_verified(body, &upper, &dst, READ_IDLE, MAX_DOWNLOAD_BYTES)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn save_verified_aborts_and_cleans_up_past_byte_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("handoff.exe.new");
+        let chunks = [
+            Ok::<_, Infallible>(vec![b'a'; 40]),
+            Ok::<_, Infallible>(vec![b'b'; 40]),
+        ];
+        let err = save_verified(stream::iter(chunks), &sha_of(b"x"), &dst, READ_IDLE, 64)
+            .await
+            .unwrap_err();
+        assert!(err.contains("maximum size limit"), "{err}");
+        assert!(!dst.exists());
     }
 
     #[test]
@@ -1047,6 +1115,76 @@ mod tests {
         assert_eq!(from_executable.sha256, sha);
         assert_eq!(from_executable.notes, "- From release body");
         assert_eq!(from_executable.url, fallback_url);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_non_loopback_http_update_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("handoff.exe.new");
+        let sha = sha_of(b"bin");
+        let err = fetch_manifest_quick("http://relay.example/dl/handoff-version.json")
+            .await
+            .unwrap_err();
+        assert!(err.contains("https"), "expected https error, got: {err}");
+        let err = download_verified("http://relay.example/dl/handoff.exe", &sha, &dst)
+            .await
+            .unwrap_err();
+        assert!(err.contains("https"), "expected https error, got: {err}");
+        assert!(!dst.exists());
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_manifest_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            let body = vec![b' '; 2 * 1024 * 1024];
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+        });
+
+        let url = format!("http://{addr}/dl/handoff-version.json");
+        let err = fetch_manifest_quick(&url).await.unwrap_err();
+        assert!(err.contains("size") || err.contains("large"), "{err}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_cross_host_redirect_during_manifest_fetch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            let resp = concat!(
+                "HTTP/1.1 302 Found\r\n",
+                "Location: https://evil.example/handoff-version.json\r\n",
+                "Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let url = format!("http://{addr}/dl/handoff-version.json");
+        let err = fetch_manifest_quick(&url).await.unwrap_err();
+        assert!(err.contains("redirect"), "{err}");
         server.abort();
     }
 }

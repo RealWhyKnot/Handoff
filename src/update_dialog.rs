@@ -15,6 +15,9 @@ use windows::Win32::UI::Controls::{
 use windows::core::{HRESULT, PCWSTR, w};
 
 use crate::cmd::update::VersionManifest;
+pub use crate::update_notes::{
+    ELLIPSIS, MAX_NOTES_CHARS, MAX_NOTES_LINES, format_release_notes, without_link_markup,
+};
 use crate::update_state::normalize_version;
 
 pub const TITLE: &str = "Handoff Update";
@@ -22,11 +25,7 @@ pub const UPDATE_NOW_BUTTON: i32 = 1001;
 pub const LATER_BUTTON: i32 = 1002;
 pub const SKIP_VERSION_BUTTON: i32 = 1003;
 pub const NOTES_LINK_TEXT: &str = "View full release notes on GitHub";
-pub const MAX_NOTES_LINES: usize = 10;
-pub const MAX_NOTES_CHARS: usize = 600;
-pub const ELLIPSIS: char = '\u{2026}';
 
-const MIN_PARTIAL_CHARS: usize = 20;
 #[cfg(windows)]
 const MAX_LINK_CHARS: usize = 2048;
 #[cfg(windows)]
@@ -102,267 +101,6 @@ pub fn release_notes_url(manifest: &VersionManifest) -> String {
         return url;
     }
     RELEASES_PAGE_URL.to_owned()
-}
-
-#[must_use]
-pub fn without_link_markup(text: &str) -> String {
-    let (mut output, mut cursor) = (String::with_capacity(text.len()), 0);
-    while let Some(offset) = text[cursor..].find('<') {
-        let start = cursor + offset;
-        output.push_str(&text[cursor..start]);
-        let trimmed = text[start + 1..].trim_start_matches(char::is_whitespace);
-        let after = trimmed
-            .strip_prefix('/')
-            .map_or(trimmed, |rest| rest.trim_start_matches(char::is_whitespace));
-        output.push(if after.starts_with(['a', 'A']) {
-            '\u{2039}'
-        } else {
-            '<'
-        });
-        cursor = start + 1;
-    }
-    output.push_str(&text[cursor..]);
-    output
-}
-
-fn strip_html_comments(text: &str) -> String {
-    let (mut output, mut cursor) = (String::with_capacity(text.len()), 0);
-    while let Some(offset) = text[cursor..].find("<!--") {
-        let start = cursor + offset;
-        output.push_str(&text[cursor..start]);
-        let Some(end_offset) = text[start + 4..].find("-->") else {
-            return output;
-        };
-        cursor = start + 7 + end_offset;
-    }
-    output.push_str(&text[cursor..]);
-    output
-}
-
-fn parse_bracket_paren(text: &str, start_bracket: usize) -> Option<(usize, &str)> {
-    let inner = start_bracket + 1;
-    let close_bracket = text[inner..].find(']')? + inner;
-    let paren_inner = text[close_bracket + 1..]
-        .starts_with('(')
-        .then_some(close_bracket + 2)?;
-    let close_paren = text[paren_inner..].find(')')? + paren_inner;
-    Some((close_paren + 1, &text[inner..close_bracket]))
-}
-
-fn strip_markdown_media_and_links(text: &str) -> String {
-    let (mut output, mut cursor) = (String::with_capacity(text.len()), 0);
-    while cursor < text.len() {
-        let rest = &text[cursor..];
-        if rest.starts_with("[![")
-            && let Some((after, _)) = parse_bracket_paren(text, cursor + 2)
-            && text[after..].starts_with("](")
-            && let Some(close) = text[after + 2..].find(')')
-        {
-            cursor = after + 3 + close;
-        } else if rest.starts_with("![")
-            && let Some((after, _)) = parse_bracket_paren(text, cursor + 1)
-        {
-            cursor = after;
-        } else if rest.starts_with('[')
-            && let Some((after, label)) = parse_bracket_paren(text, cursor)
-            && !label.is_empty()
-        {
-            output.push_str(label);
-            cursor = after;
-        } else {
-            let next_char = rest.chars().next().unwrap_or_default();
-            output.push(next_char);
-            cursor += next_char.len_utf8();
-        }
-    }
-    output
-}
-
-fn is_known_html_tag(name: &str) -> bool {
-    const TAGS: &str = concat!(
-        ",a,abbr,b,blockquote,br,code,dd,del,details,div,dl,dt,em,",
-        "h1,h2,h3,h4,h5,h6,hr,i,img,ins,kbd,li,ol,p,picture,pre,s,",
-        "source,span,strong,sub,summary,sup,table,tbody,td,th,thead,tr,u,ul,video,"
-    );
-    !name.contains(',') && TAGS.contains(&format!(",{},", name.to_ascii_lowercase()))
-}
-
-fn match_html_tag_end(text: &str, lt_pos: usize) -> Option<usize> {
-    let after_slash = text[lt_pos + 1..]
-        .strip_prefix('/')
-        .unwrap_or(&text[lt_pos + 1..]);
-    let name_len = after_slash
-        .bytes()
-        .take_while(u8::is_ascii_alphanumeric)
-        .count();
-    let after_name = &after_slash[name_len..];
-    if name_len == 0
-        || !is_known_html_tag(&after_slash[..name_len])
-        || after_name
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    Some((text.len() - after_name.len()) + after_name.find('>')? + 1)
-}
-
-fn strip_tags(text: &str) -> String {
-    let mut current = text.to_owned();
-    loop {
-        let (mut next, mut cursor) = (String::with_capacity(current.len()), 0);
-        while let Some(offset) = current[cursor..].find('<') {
-            let lt_pos = cursor + offset;
-            next.push_str(&current[cursor..lt_pos]);
-            if let Some(tag_end) = match_html_tag_end(&current, lt_pos) {
-                cursor = tag_end;
-            } else {
-                next.push('<');
-                cursor = lt_pos + 1;
-            }
-        }
-        next.push_str(&current[cursor..]);
-        if next == current {
-            return current;
-        }
-        current = next;
-    }
-}
-
-fn strip_up_to_three_spaces(raw: &str) -> &str {
-    &raw[raw.bytes().take(3).take_while(|byte| *byte == b' ').count()..]
-}
-
-fn strip_quotes_and_heading(line: &str) -> &str {
-    let mut quoted = strip_up_to_three_spaces(line);
-    let mut saw_quote = false;
-    while let Some(after_gt) = quoted.strip_prefix('>') {
-        saw_quote = true;
-        quoted = after_gt.strip_prefix(' ').unwrap_or(after_gt);
-    }
-    let after_quote = if saw_quote { quoted } else { line };
-    let rest = strip_up_to_three_spaces(after_quote);
-    let hashes = rest.bytes().take_while(|byte| *byte == b'#').count();
-    if (1..=6).contains(&hashes) && rest[hashes..].starts_with([' ', '\t']) {
-        let trimmed = rest[hashes..].trim_start_matches([' ', '\t']);
-        let end_trimmed = trimmed.trim_end();
-        let no_closing = end_trimmed.trim_end_matches('#');
-        return if no_closing.len() < end_trimmed.len() && no_closing.ends_with([' ', '\t']) {
-            no_closing.trim_end()
-        } else {
-            trimmed
-        };
-    }
-    after_quote
-}
-
-fn clean_line(raw: &str) -> String {
-    const ESCAPABLE: &str = r"\`*_{}[]()#+.!<>|~-";
-    let no_ctrl: String = raw.chars().filter(|ch| !ch.is_control()).collect();
-    let debolded = strip_quotes_and_heading(&no_ctrl)
-        .trim_end()
-        .replace("**", "")
-        .replace('`', "");
-    let mut cleaned = String::with_capacity(debolded.len());
-    let mut chars = debolded.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' && chars.peek().is_some_and(|next| ESCAPABLE.contains(*next)) {
-            cleaned.extend(chars.next());
-        } else {
-            cleaned.push(ch);
-        }
-    }
-    let leading = cleaned.bytes().take_while(|byte| *byte == b' ').count();
-    let rest = &cleaned[leading..];
-    if let Some(after_marker) = rest.strip_prefix(['-', '*', '+']) {
-        let after_ws = after_marker.trim_start_matches([' ', '\t']);
-        if after_marker.is_empty() || after_ws.len() < after_marker.len() {
-            let item = after_ws.trim_end();
-            return if item.is_empty() {
-                String::new()
-            } else {
-                format!("{}\u{2022} {item}", if leading >= 2 { "  " } else { "" })
-            };
-        }
-    }
-    cleaned.trim().to_owned()
-}
-
-fn cap_notes(lines: &[String]) -> String {
-    let (mut kept, mut used, mut partial, mut cut_short) = (Vec::new(), 0, None, false);
-    for line in lines {
-        if kept.len() >= MAX_NOTES_LINES {
-            cut_short = true;
-            break;
-        }
-        let sep = usize::from(!kept.is_empty());
-        let cost = sep + line.chars().count();
-        if used + cost + 2 > MAX_NOTES_CHARS {
-            let room = MAX_NOTES_CHARS.saturating_sub(used + sep + 1);
-            if room >= MIN_PARTIAL_CHARS {
-                let cut: String = line.chars().take(room).collect();
-                let word = match cut.rsplit_once(' ') {
-                    Some((head, _)) if head.chars().count() * 2 >= room => head,
-                    _ => cut.as_str(),
-                };
-                partial = Some(word.trim_end().to_owned());
-            }
-            cut_short = true;
-            break;
-        }
-        used += cost;
-        kept.push(line.clone());
-    }
-    if let Some(mut line) = partial {
-        line.push(ELLIPSIS);
-        kept.push(line);
-    } else if cut_short {
-        kept.truncate(MAX_NOTES_LINES - 1);
-        while kept.last().is_some_and(String::is_empty) {
-            kept.pop();
-        }
-        kept.push(ELLIPSIS.to_string());
-    }
-    kept.join("\n")
-}
-
-#[must_use]
-pub fn format_release_notes(body: &str) -> Option<String> {
-    let trimmed = body.trim();
-    let is_placeholder = trimmed
-        .strip_prefix("Release ")
-        .is_some_and(|rest| !rest.trim().is_empty() && !rest.trim().contains(char::is_whitespace));
-    if trimmed.is_empty() || is_placeholder {
-        return None;
-    }
-    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
-    let stripped = strip_tags(&strip_markdown_media_and_links(&strip_html_comments(
-        &normalized,
-    )));
-    let mut lines: Vec<String> = Vec::new();
-    for raw in stripped.lines() {
-        if lines.len() > MAX_NOTES_LINES && lines.last().is_some_and(|line| !line.is_empty()) {
-            break;
-        }
-        let trimmed_raw = raw.trim();
-        let unindented = strip_up_to_three_spaces(raw);
-        let is_rule = trimmed_raw.len() >= 3
-            && trimmed_raw.bytes().next().is_some_and(|byte| {
-                matches!(byte, b'-' | b'*' | b'_') && trimmed_raw.bytes().all(|item| item == byte)
-            });
-        if is_rule || unindented.starts_with("```") || unindented.starts_with("~~~") {
-            continue;
-        }
-        let line = clean_line(raw);
-        if !line.is_empty() || lines.last().is_some_and(|prev| !prev.is_empty()) {
-            lines.push(line);
-        }
-    }
-    while lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-    (!lines.is_empty()).then(|| without_link_markup(&cap_notes(&lines)))
 }
 
 #[must_use]
@@ -597,6 +335,7 @@ unsafe extern "system" fn dialog_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update_notes::strip_tags;
 
     #[test]
     fn release_url_allowlist_accepts_only_handoff_releases() {
@@ -792,5 +531,50 @@ mod tests {
         );
         assert_eq!(decision_for(LATER_BUTTON), UpdateDecision::Later);
         assert_eq!(decision_for(2), UpdateDecision::Later);
+    }
+
+    #[test]
+    fn strip_tags_handles_deeply_nested_tags_in_linear_time() {
+        let depth = 12_000;
+        let nested_open = format!("{}{}", "<b".repeat(depth), ">".repeat(depth));
+        let started = std::time::Instant::now();
+        assert_eq!(strip_tags(&nested_open), "");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "strip_tags took {:?} (quadratic blowup)",
+            started.elapsed()
+        );
+        let nested_around = format!("{}visible{}", "<b>".repeat(depth), "</b>".repeat(depth));
+        assert_eq!(strip_tags(&nested_around), "visible");
+    }
+
+    #[test]
+    fn format_release_notes_handles_many_unclosed_brackets_with_trailing_close_in_linear_time() {
+        let trailing_bracket = format!("{}]", "[".repeat(32_767));
+        let started = std::time::Instant::now();
+        let _ = format_release_notes(&trailing_bracket);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(150),
+            "trailing bracket took {:?} (quadratic blowup)",
+            started.elapsed()
+        );
+
+        let trailing_open_paren = format!("{}]({}", "[".repeat(16_383), "a".repeat(16_383));
+        let started = std::time::Instant::now();
+        let _ = format_release_notes(&trailing_open_paren);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(150),
+            "trailing ]( took {:?} (quadratic blowup)",
+            started.elapsed()
+        );
+
+        let trailing_with_paren = format!("{}])", "[".repeat(32_765));
+        let started = std::time::Instant::now();
+        let _ = format_release_notes(&trailing_with_paren);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(150),
+            "trailing ]) took {:?} (quadratic blowup)",
+            started.elapsed()
+        );
     }
 }

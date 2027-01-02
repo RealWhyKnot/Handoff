@@ -24,4 +24,5 @@ mod tunnel_http;
 mod tunnel_session;
 mod tunnel_wire;
 pub mod update;
+mod update_http;
 pub mod version;
