@@ -77,24 +77,32 @@ Get-CimInstance Win32_Process | Where-Object {
 ",
 );
 
-const CONTROL_TEMPLATE: &str = r"
+const CONTROL_TEMPLATE: &str = r#"
 $name = @@NAME@@
 $action = @@ACTION@@
-$before = Get-Service -Name $name -ErrorAction Stop
-switch ($action) {
-    'start' { Start-Service -Name $name -ErrorAction Stop }
-    'stop' { Stop-Service -Name $name -Force -ErrorAction Stop }
-    'restart' { Restart-Service -Name $name -Force -ErrorAction Stop }
+$matches = @(Get-Service -Name $name -ErrorAction Stop)
+if ($matches.Count -ne 1) {
+    throw "expected exactly one service named '$name', found $($matches.Count)"
 }
-$after = Get-Service -Name $name -ErrorAction Stop
+$before = $matches[0]
+if ($before.Name -ne $name -and $before.DisplayName -ne $name) {
+    throw "service '$name' did not match an exact service name"
+}
+$beforeStatus = $before.Status.ToString()
+switch ($action) {
+    'start' { Start-Service -InputObject $before -ErrorAction Stop }
+    'stop' { Stop-Service -InputObject $before -Force -ErrorAction Stop }
+    'restart' { Restart-Service -InputObject $before -Force -ErrorAction Stop }
+}
+$after = Get-Service -Name $before.Name -ErrorAction Stop
 [ordered]@{
     name = $after.Name
     display_name = $after.DisplayName
     action = $action
-    before = $before.Status.ToString()
+    before = $beforeStatus
     after = $after.Status.ToString()
 } | ConvertTo-Json -Compress
-";
+"#;
 
 const STATUS_TEMPLATE: &str = concat!(
     r#"
@@ -360,6 +368,11 @@ async fn proc_find(ctx: Ctx, args: Args) -> CapResult {
         .map_err(HandlerError::from)
 }
 
+fn has_disallowed_service_chars(name: &str) -> bool {
+    name.chars()
+        .any(|character| character.is_control() || "*?[]/\\".contains(character))
+}
+
 pub fn control_args(args: &Args) -> Result<(String, String), HandlerError> {
     let name = string_arg(args, "name", "").trim().to_string();
     let action = string_arg(args, "action", "").trim().to_lowercase();
@@ -368,6 +381,12 @@ pub fn control_args(args: &Args) -> Result<(String, String), HandlerError> {
     }
     if name.chars().count() > 256 {
         return Err(HandlerError::plain("svc.control: 'name' is too long"));
+    }
+    if has_disallowed_service_chars(&name) {
+        return Err(HandlerError::plain(format!(
+            "svc.control: {} is not a valid service name",
+            go_quote(&name)
+        )));
     }
     match action.as_str() {
         "start" | "stop" | "restart" => {}
@@ -412,11 +431,7 @@ pub fn service_names(raw: &str) -> Result<Vec<String>, HandlerError> {
         .map(str::trim)
         .filter(|part| !part.is_empty())
     {
-        if part.len() > 256
-            || part
-                .chars()
-                .any(|character| character.is_control() || "*?[]".contains(character))
-        {
+        if part.len() > 256 || has_disallowed_service_chars(part) {
             return Err(HandlerError::plain(format!(
                 "svc.status: {} is not a valid service name",
                 go_quote(part)
@@ -649,6 +664,12 @@ mod tests {
         let err = control_args(&args(json!({"name": long, "action": "stop"}))).unwrap_err();
         assert_eq!(err.message, "svc.control: 'name' is too long");
         assert!(control_args(&args(json!({"name": "s".repeat(256), "action": "stop"}))).is_ok());
+        for bad in ["*", "Win*", "Spool?", "svc[1]", "a\nb", "a\\b", "a/b"] {
+            assert!(
+                control_args(&args(json!({"name": bad, "action": "stop"}))).is_err(),
+                "{bad} should be rejected"
+            );
+        }
     }
 
     #[test]
