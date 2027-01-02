@@ -16,6 +16,10 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
+pub const MAX_CONCURRENT_TUNNELS: usize = 32;
+
+const MAX_FRAME_B64_LEN: usize = (MAX_FRAME_PAYLOAD / 3 + 2) * 4;
+
 pub struct TunnelMgr {
     bridge: Arc<dyn TunnelBridge>,
     lookup: Lookup,
@@ -126,6 +130,11 @@ impl TunnelMgr {
             }
             return Ok(Arc::clone(existing));
         }
+        if tunnels.len() >= MAX_CONCURRENT_TUNNELS {
+            return Err(format!(
+                "tunnel.open: at most {MAX_CONCURRENT_TUNNELS} concurrent tunnels are allowed"
+            ));
+        }
         let tunnel = Arc::new(TunnelState {
             id: tunnel_id.to_string(),
             local_port: port,
@@ -172,6 +181,24 @@ impl TunnelMgr {
         match kind {
             "tunnel.stream_open" => tunnel.enqueue(stream_id, Frame::StreamOpen),
             "tunnel.data" => {
+                if !tunnel.has_queue(stream_id) {
+                    return;
+                }
+                if data_b64.len() > MAX_FRAME_B64_LEN {
+                    tracing::info!(
+                        "tunnel data oversize encoded tunnel={tunnel_id} stream={stream_id} bytes={}",
+                        data_b64.len()
+                    );
+                    let bridge = Arc::clone(&self.bridge);
+                    let (tid, sid) = (tunnel_id.to_string(), stream_id.to_string());
+                    tokio::spawn(async move {
+                        let _ = bridge
+                            .send_tunnel_stream_close(&tid, &sid, "frame too large")
+                            .await;
+                    });
+                    tunnel.enqueue(stream_id, Frame::StreamClose("frame too large".to_string()));
+                    return;
+                }
                 let payload = match base64::engine::general_purpose::STANDARD.decode(data_b64) {
                     Ok(bytes) => bytes,
                     Err(err) => {

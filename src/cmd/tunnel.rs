@@ -750,4 +750,321 @@ Host: 127.0.0.1
         let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
         server.abort();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn half_close_does_not_discard_server_response() {
+        let (url, _, server) = ws_server(move |_, mut ws| async move {
+            let _ = ws.send(ready_frame()).await;
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(text) = msg else { continue };
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if frame["kind"] == "data" {
+                    let sid = frame["stream_id"].as_str().unwrap().to_string();
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let body = base64::engine::general_purpose::STANDARD
+                        .encode(b"HTTP/1.0 200 OK\r\n\r\nhello-after-half-close");
+                    let reply = serde_json::json!({
+                        "kind": "data",
+                        "tunnel_id": "tn1",
+                        "stream_id": sid,
+                        "data_base64": body
+                    });
+                    let _ = ws.send(Message::text(reply.to_string())).await;
+                    let close = serde_json::json!({
+                        "kind": "stream_close",
+                        "tunnel_id": "tn1",
+                        "stream_id": sid,
+                        "reason": "eof"
+                    });
+                    let _ = ws.send(Message::text(close.to_string())).await;
+                }
+            }
+        })
+        .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let run = tokio::spawn(run_sessions(
+            opts(""),
+            url,
+            listener,
+            addr.port(),
+            cancel.clone(),
+        ));
+
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        conn.shutdown().await.unwrap();
+
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut got))
+            .await
+            .expect("response did not arrive")
+            .unwrap();
+        assert_eq!(got, b"HTTP/1.0 200 OK\r\n\r\nhello-after-half-close");
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_stop_immediately_on_pre_ready_refusal() {
+        for refusal in [
+            serde_json::json!({"kind": "error", "message": "not found"}),
+            serde_json::json!({"kind": "tunnel_closed", "reason": "revoked"}),
+        ] {
+            let (url, dials, server) = ws_server(move |_, mut ws| {
+                let refusal = refusal.clone();
+                async move {
+                    let _ = ws.send(Message::text(refusal.to_string())).await;
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            })
+            .await;
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let cancel = CancellationToken::new();
+            let run = tokio::spawn(run_sessions(opts(""), url, listener, port, cancel.clone()));
+            let outcome = tokio::time::timeout(Duration::from_secs(2), run).await;
+            cancel.cancel();
+            server.abort();
+            let result = outcome
+                .expect("pre-ready refusal should not loop forever")
+                .unwrap();
+            assert!(result.is_err(), "expected terminal error, got {result:?}");
+            assert_eq!(dials.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keep_alive_requests_rewrite_host_on_every_request() {
+        let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let record = Arc::clone(&seen);
+        let (url, _, server) = ws_server(move |_, mut ws| {
+            let record = Arc::clone(&record);
+            async move {
+                let _ = ws.send(ready_frame()).await;
+                let mut count = 0usize;
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(text) = msg else { continue };
+                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if frame["kind"] == "data" {
+                        let sid = frame["stream_id"].as_str().unwrap().to_string();
+                        let decoded = base64::engine::general_purpose::STANDARD
+                            .decode(frame["data_base64"].as_str().unwrap())
+                            .unwrap();
+                        record.lock().unwrap().push(decoded);
+                        count += 1;
+                        let payload =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nr{count:02}");
+                        let body = base64::engine::general_purpose::STANDARD.encode(payload);
+                        let reply = serde_json::json!({
+                            "kind": "data",
+                            "tunnel_id": "tn1",
+                            "stream_id": sid,
+                            "data_base64": body
+                        });
+                        let _ = ws.send(Message::text(reply.to_string())).await;
+                        if count >= 2 {
+                            let close = serde_json::json!({
+                                "kind": "stream_close",
+                                "tunnel_id": "tn1",
+                                "stream_id": sid,
+                                "reason": "eof"
+                            });
+                            let _ = ws.send(Message::text(close.to_string())).await;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let run = tokio::spawn(run_sessions(
+            opts("fritz.repeater"),
+            url,
+            listener,
+            addr.port(),
+            cancel.clone(),
+        ));
+
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(b"GET /one HTTP/1.1\r\nHost: 127.0.0.1:47800\r\n\r\n")
+            .await
+            .unwrap();
+        let mut first = [0u8; 41];
+        tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut first))
+            .await
+            .expect("first response timed out")
+            .unwrap();
+        assert!(first.ends_with(b"r01"));
+
+        conn.write_all(b"GET /two HTTP/1.1\r\nHost: 127.0.0.1:47800\r\n\r\n")
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut rest))
+            .await
+            .expect("second response timed out")
+            .unwrap();
+        assert!(rest.ends_with(b"r02"));
+
+        let sent: Vec<u8> = seen.lock().unwrap().concat();
+        let sent_text = String::from_utf8_lossy(&sent);
+        assert!(
+            !sent_text.contains("Host: 127.0.0.1"),
+            "second request kept local Host header: {sent_text}"
+        );
+        assert_eq!(
+            sent_text.matches("Host: fritz.repeater").count(),
+            2,
+            "{sent_text}"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_local_client_does_not_freeze_other_streams() {
+        let (url, _, server) = ws_server(move |_, mut ws| async move {
+            let _ = ws.send(ready_frame()).await;
+            let mut slow_sid: Option<String> = None;
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(text) = msg else { continue };
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if frame["kind"] != "data" {
+                    continue;
+                }
+                let sid = frame["stream_id"].as_str().unwrap().to_string();
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(frame["data_base64"].as_str().unwrap())
+                    .unwrap();
+                if decoded.starts_with(b"SLOW") {
+                    slow_sid = Some(sid.clone());
+                    let big = base64::engine::general_purpose::STANDARD.encode(vec![b'z'; 65_536]);
+                    for _ in 0..200 {
+                        let reply = serde_json::json!({
+                            "kind": "data",
+                            "tunnel_id": "tn1",
+                            "stream_id": sid,
+                            "data_base64": big
+                        });
+                        if ws.send(Message::text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                } else if decoded.starts_with(b"FAST") {
+                    assert_ne!(slow_sid.as_deref(), Some(sid.as_str()));
+                    let body = base64::engine::general_purpose::STANDARD.encode(b"fast-ok");
+                    let reply = serde_json::json!({
+                        "kind": "data",
+                        "tunnel_id": "tn1",
+                        "stream_id": sid,
+                        "data_base64": body
+                    });
+                    let _ = ws.send(Message::text(reply.to_string())).await;
+                    let close = serde_json::json!({
+                        "kind": "stream_close",
+                        "tunnel_id": "tn1",
+                        "stream_id": sid,
+                        "reason": "eof"
+                    });
+                    let _ = ws.send(Message::text(close.to_string())).await;
+                }
+            }
+        })
+        .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let run = tokio::spawn(run_sessions(
+            opts(""),
+            url,
+            listener,
+            addr.port(),
+            cancel.clone(),
+        ));
+
+        let mut slow_conn = TcpStream::connect(addr).await.unwrap();
+        slow_conn.write_all(b"SLOW").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut fast_conn = TcpStream::connect(addr).await.unwrap();
+        fast_conn.write_all(b"FAST").await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), fast_conn.read_to_end(&mut got))
+            .await
+            .expect("fast stream stalled behind slow client")
+            .unwrap();
+        assert_eq!(got, b"fast-ok");
+
+        drop(slow_conn);
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+        server.abort();
+    }
+
+    #[test]
+    fn accept_backoff_doubles_and_caps() {
+        use crate::cmd::tunnel_client::next_accept_backoff;
+        assert_eq!(
+            next_accept_backoff(Duration::from_millis(50)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            next_accept_backoff(Duration::from_millis(600)),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn http_host_rewriter_handles_bodies_pipelining_chunked_and_upgrade() {
+        use crate::cmd::tunnel_http::HttpHostRewriter;
+
+        let mut rewriter = HttpHostRewriter::new("router.lan".to_string());
+        let pipelined = concat!(
+            "POST /a HTTP/1.1\r\nHost: 127.0.0.1:80\r\nContent-Length: 5\r\n\r\nhello",
+            "GET /b HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n",
+        );
+        let out = rewriter.push(pipelined.as_bytes());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                "POST /a HTTP/1.1\r\nHost: router.lan\r\nContent-Length: 5\r\n\r\nhello",
+                "GET /b HTTP/1.1\r\nHost: router.lan\r\n\r\n",
+            )
+        );
+
+        let mut ws_rewriter = HttpHostRewriter::new("router.lan".to_string());
+        let ws_req = concat!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:80\r\n",
+            "Connection: Upgrade\r\nUpgrade: websocket\r\n\r\nFRAME"
+        );
+        let ws_out = ws_rewriter.push(ws_req.as_bytes());
+        assert_eq!(
+            String::from_utf8(ws_out).unwrap(),
+            concat!(
+                "GET /ws HTTP/1.1\r\nHost: router.lan\r\n",
+                "Connection: Upgrade\r\nUpgrade: websocket\r\n\r\nFRAME"
+            )
+        );
+
+        let mut chunked = HttpHostRewriter::new("router.lan".to_string());
+        let chunked_req = concat!(
+            "POST /up HTTP/1.1\r\nHost: 127.0.0.1:80\r\n",
+            "Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n0\r\n\r\n"
+        );
+        let chunked_out = String::from_utf8(chunked.push(chunked_req.as_bytes())).unwrap();
+        assert!(chunked_out.contains("Host: router.lan\r\n"));
+        assert!(chunked_out.contains("Connection: close\r\n"));
+    }
 }

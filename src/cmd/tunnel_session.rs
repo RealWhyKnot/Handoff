@@ -37,6 +37,11 @@ pub(super) enum LoopEnd {
     Failed(String),
 }
 
+enum ReadyError {
+    Terminal(String),
+    Transient(String),
+}
+
 pub async fn run_sessions(
     options: TunnelOptions,
     ws_url: String,
@@ -75,8 +80,14 @@ pub async fn run_sessions(
                 (false, Some(format!("internal error: {text}")))
             }
         };
-        if done || cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Ok(());
+        }
+        if done {
+            return match err {
+                Some(message) => Err(message),
+                None => Ok(()),
+            };
         }
         if let Some(err) = err {
             tracing::info!("tunnel session ended: {err}");
@@ -146,7 +157,8 @@ async fn serve_session(
 
     let ready = match await_tunnel_ready(cancel, &mut source, &mut unzip).await {
         Ok(ready) => ready,
-        Err(err) => return (false, Some(err)),
+        Err(ReadyError::Terminal(err)) => return (true, Some(err)),
+        Err(ReadyError::Transient(err)) => return (false, Some(err)),
     };
 
     let http_host = if opts.http_host.is_empty() {
@@ -203,19 +215,21 @@ async fn await_tunnel_ready(
     cancel: &CancellationToken,
     source: &mut WsSource,
     unzip: &mut Option<Unpacker>,
-) -> Result<TunnelReady, String> {
+) -> Result<TunnelReady, ReadyError> {
     let wait = async {
         loop {
             let msg = match source.next().await {
-                Some(Ok(raw_message)) => inflate(raw_message, unzip)?,
-                Some(Err(err)) => return Err(err.to_string()),
-                None => return Err("EOF".to_string()),
+                Some(Ok(raw_message)) => {
+                    inflate(raw_message, unzip).map_err(ReadyError::Transient)?
+                }
+                Some(Err(err)) => return Err(ReadyError::Transient(err.to_string())),
+                None => return Err(ReadyError::Transient("EOF".to_string())),
             };
             let Message::Text(text) = msg else {
                 if let Message::Close(frame) = msg {
-                    return Err(close_text(
-                        frame.map(|closed| (u16::from(closed.code), closed.reason.to_string())),
-                    ));
+                    return Err(ReadyError::Transient(close_text(frame.map(|closed| {
+                        (u16::from(closed.code), closed.reason.to_string())
+                    }))));
                 }
                 continue;
             };
@@ -235,17 +249,27 @@ async fn await_tunnel_ready(
                         host_port: frame.host_port,
                     });
                 }
-                "tunnel_closed" => return Err(format!("relay closed tunnel: {}", frame.reason)),
-                "error" => return Err(format!("relay refused tunnel: {}", frame.message)),
+                "tunnel_closed" => {
+                    return Err(ReadyError::Terminal(format!(
+                        "relay closed tunnel: {}",
+                        frame.reason
+                    )));
+                }
+                "error" => {
+                    return Err(ReadyError::Terminal(format!(
+                        "relay refused tunnel: {}",
+                        frame.message
+                    )));
+                }
                 _ => {}
             }
         }
     };
     tokio::select! {
-        () = cancel.cancelled() => Err("context canceled".to_string()),
+        () = cancel.cancelled() => Err(ReadyError::Transient("context canceled".to_string())),
         res = tokio::time::timeout(READY_TIMEOUT, wait) => match res {
             Ok(ready) => ready,
-            Err(_) => Err("context deadline exceeded".to_string()),
+            Err(_) => Err(ReadyError::Transient("context deadline exceeded".to_string())),
         },
     }
 }

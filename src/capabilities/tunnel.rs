@@ -15,9 +15,12 @@ pub use super::tunnel_host::tunnel_consent_target;
 pub use super::tunnel_host::tunnel_target_description;
 pub use super::tunnel_host::validate_tunnel_target_host;
 pub use super::tunnel_host::validate_tunnel_target_host_with;
+pub use super::tunnel_mgr::MAX_CONCURRENT_TUNNELS;
 pub use super::tunnel_mgr::TunnelMgr;
 pub use super::tunnel_state::DIAL_TIMEOUT;
 pub use super::tunnel_state::MAX_FRAME_PAYLOAD;
+pub use super::tunnel_state::MAX_STREAM_QUEUED_BYTES;
+pub use super::tunnel_state::MAX_STREAMS_PER_TUNNEL;
 pub use super::tunnel_state::READ_CHUNK;
 pub use super::tunnel_state::STREAM_QUEUE_DEPTH;
 pub use super::tunnel_state::TunnelState;
@@ -457,19 +460,163 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn full_queue_backpressures_without_losing_frames() {
-        let (port, server) = start_echo_server().await;
+    async fn full_queue_closes_only_the_slow_stream_without_blocking() {
+        let (echo_port, echo_server) = start_echo_server().await;
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_port = i64::from(stall_listener.local_addr().unwrap().port());
+        let stall_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((conn, _)) = stall_listener.accept().await {
+                held.push(conn);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+
         let (bridge, mgr) = fake();
-        mgr.open("tn1", port, "127.0.0.1").await.unwrap();
-        open_stream(&mgr, "tn1", "s1");
-        let mut want = Vec::new();
-        for index in 0..(STREAM_QUEUE_DEPTH * 3) {
-            let chunk = format!("{index:08}");
-            want.extend_from_slice(chunk.as_bytes());
-            write_ordered(&mgr, "tn1", "s1", chunk.as_bytes());
+        let slow_tunnel = mgr.open("tn_slow", stall_port, "127.0.0.1").await.unwrap();
+        mgr.open("tn_fast", echo_port, "127.0.0.1").await.unwrap();
+        open_stream(&mgr, "tn_slow", "s_slow");
+        open_stream(&mgr, "tn_fast", "s_fast");
+        wait_stream_count(&slow_tunnel, 1).await;
+
+        let started = Instant::now();
+        let chunk = vec![b'x'; 16 * 1024];
+        for _ in 0..(STREAM_QUEUE_DEPTH + 64) {
+            write_ordered(&mgr, "tn_slow", "s_slow", &chunk);
         }
-        let got = wait_echo(&bridge, "tn1", "s1", want.len()).await;
-        assert_eq!(&got[..want.len()], &want[..]);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "enqueue blocked for {:?}",
+            started.elapsed()
+        );
+
+        let deadline = Instant::now() + LOOPBACK_WAIT;
+        while !bridge
+            .close_reasons()
+            .iter()
+            .any(|reason| reason == "tn_slow:s_slow:stream queue full")
+        {
+            assert!(Instant::now() < deadline, "{:?}", bridge.close_reasons());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        write_ordered(&mgr, "tn_fast", "s_fast", b"healthy-peer");
+        let got = wait_echo(&bridge, "tn_fast", "s_fast", 12).await;
+        assert_eq!(got, b"healthy-peer");
+
+        mgr.shutdown();
+        echo_server.abort();
+        stall_server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stray_data_without_stream_open_allocates_no_queues() {
+        let (_, mgr) = fake();
+        let tunnel = mgr.open("tn1", 8080, "127.0.0.1").await.unwrap();
+        for index in 0..64 {
+            let sid = format!("stray-{index}");
+            write_ordered(&mgr, "tn1", &sid, b"hello");
+            mgr.enqueue_frame("tunnel.stream_close", "tn1", &sid, "", "eof");
+        }
+        assert_eq!(tunnel.queue_count(), 0);
+        assert_eq!(tunnel.stream_count(), 0);
+        mgr.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enforces_max_concurrent_tunnels_and_streams_per_tunnel() {
+        let (bridge, mgr) = fake();
+        for index in 0..MAX_CONCURRENT_TUNNELS {
+            mgr.open(&format!("tn-{index}"), 8080, "127.0.0.1")
+                .await
+                .unwrap();
+        }
+        let err = mgr
+            .open("tn-overflow", 8080, "127.0.0.1")
+            .await
+            .err()
+            .expect("expected tunnel cap error");
+        assert!(err.contains("concurrent tunnels"), "{err}");
+
+        assert!(mgr.close_tunnel("tn-0", "done"));
+        let tunnel = mgr.open("tn-reopened", 8080, "127.0.0.1").await.unwrap();
+        let _ = tunnel;
+        assert!(mgr.close_tunnel("tn-reopened", "done"));
+
+        let (echo_port, server) = start_echo_server().await;
+        let stream_tunnel = mgr
+            .open("tn-cap-streams", echo_port, "127.0.0.1")
+            .await
+            .unwrap();
+        for index in 0..MAX_STREAMS_PER_TUNNEL {
+            open_stream(&mgr, "tn-cap-streams", &format!("s-{index}"));
+        }
+        assert_eq!(stream_tunnel.queue_count(), MAX_STREAMS_PER_TUNNEL);
+        open_stream(&mgr, "tn-cap-streams", "s-overflow");
+        assert_eq!(stream_tunnel.queue_count(), MAX_STREAMS_PER_TUNNEL);
+
+        let deadline = Instant::now() + LOOPBACK_WAIT;
+        while !bridge
+            .close_reasons()
+            .iter()
+            .any(|reason| reason == "tn-cap-streams:s-overflow:too many open streams")
+        {
+            assert!(Instant::now() < deadline, "{:?}", bridge.close_reasons());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        mgr.shutdown();
+        server.abort();
+    }
+
+    struct FailingDataBridge;
+
+    impl TunnelBridge for FailingDataBridge {
+        fn send_tunnel_data<'call>(
+            &'call self,
+            _: &'call str,
+            _: &'call str,
+            _: &'call [u8],
+        ) -> BoxFuture<'call, Result<(), String>> {
+            Box::pin(async { Err("bridge write failed".to_string()) })
+        }
+
+        fn send_tunnel_stream_close<'call>(
+            &'call self,
+            _: &'call str,
+            _: &'call str,
+            _: &'call str,
+        ) -> BoxFuture<'call, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_tunnel_close<'call>(
+            &'call self,
+            _: &'call str,
+            _: &'call str,
+        ) -> BoxFuture<'call, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_pump_exit_wakes_consume_and_cleans_queue() {
+        let (port, server) = start_echo_server().await;
+        let mgr = TunnelMgr::new(Arc::new(FailingDataBridge));
+        let tunnel = mgr.open("tn1", port, "127.0.0.1").await.unwrap();
+        open_stream(&mgr, "tn1", "s1");
+        wait_stream_count(&tunnel, 1).await;
+        write_ordered(&mgr, "tn1", "s1", b"trigger-upstream-failure");
+
+        let deadline = Instant::now() + LOOPBACK_WAIT;
+        while tunnel.queue_count() > 0 || tunnel.stream_count() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "leaked queue={} stream={}",
+                tunnel.queue_count(),
+                tunnel.stream_count()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         mgr.shutdown();
         server.abort();
     }
