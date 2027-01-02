@@ -179,7 +179,7 @@ pub fn term_for(category: Category, ask: Ask) -> Term {
     }
 }
 
-pub const GATED_KINDS: [(&str, Category); 18] = [
+pub const GATED_KINDS: [(&str, Category); 19] = [
     ("fs.upload", Category::Files),
     ("fs.mkdir", Category::Files),
     ("fs.delete", Category::Files),
@@ -191,6 +191,7 @@ pub const GATED_KINDS: [(&str, Category); 18] = [
     ("pico.bootsel", Category::Devices),
     ("pico.flash", Category::Devices),
     ("pico.reset", Category::Devices),
+    ("pico.verify", Category::Devices),
     ("tunnel.open", Category::Network),
     ("net.repair", Category::Network),
     ("sys.screenshot", Category::Capture),
