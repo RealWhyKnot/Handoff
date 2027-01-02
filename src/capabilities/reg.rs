@@ -15,8 +15,21 @@ $hasValue = $@@HAS_VALUE@@
 $recursive = $@@RECURSIVE@@
 $max = @@MAX@@
 
+$hiveRoots = @{
+    HKLM = 'HKEY_LOCAL_MACHINE'
+    HKCU = 'HKEY_CURRENT_USER'
+    HKCR = 'HKEY_CLASSES_ROOT'
+    HKU  = 'HKEY_USERS'
+    HKCC = 'HKEY_CURRENT_CONFIG'
+}
 $root = "$hive`:\$key"
-if (-not (Test-Path -LiteralPath $root)) {
+$providerBase = "Registry::$($hiveRoots[$hive])"
+function To-ProviderPath($displayPath) {
+    $rel = $displayPath.Substring($hive.Length + 2)
+    return "$providerBase\$rel"
+}
+$rootProvider = To-ProviderPath $root
+if (-not (Test-Path -LiteralPath $rootProvider)) {
     [ordered]@{
         error = "key not found"
         path  = $root
@@ -27,7 +40,7 @@ if (-not (Test-Path -LiteralPath $root)) {
 $noExpand = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
 
 function Get-RegEntry($psPath) {
-    $item = Get-Item -LiteralPath $psPath -ErrorAction Stop
+    $item = Get-Item -LiteralPath (To-ProviderPath $psPath) -ErrorAction Stop
     $entry = [ordered]@{
         path     = $psPath
         subkeys  = @($item.GetSubKeyNames())
@@ -52,7 +65,7 @@ function Get-RegEntry($psPath) {
 }
 
 if ($hasValue) {
-    $item = Get-Item -LiteralPath $root -ErrorAction SilentlyContinue
+    $item = Get-Item -LiteralPath $rootProvider -ErrorAction SilentlyContinue
     if (-not $item -or -not ($item.GetValueNames() -contains $value)) {
         [ordered]@{
             error = "value not found"
@@ -102,7 +115,7 @@ while ($stack.Count -gt 0 -and $visited.Count -lt $max) {
     path     = $root
     count    = $visited.Count
     max      = $max
-    entries  = @($visited)
+    entries  = $visited.ToArray()
 } | ConvertTo-Json -Compress -Depth 6
 "#;
 
@@ -182,11 +195,41 @@ fn strip_control_set(norm: &str) -> Option<String> {
     Some(format!("system\\currentcontrolset{}", &rest[sep..]))
 }
 
+const HIVE_ROOT_PREFIXES: &[&str] = &[
+    "hkey_local_machine",
+    "hkey_current_user",
+    "hkey_classes_root",
+    "hkey_users",
+    "hkey_current_config",
+    "hklm:",
+    "hkcu:",
+    "hkcr:",
+    "hku:",
+    "hkcc:",
+];
+
+fn strip_leading_hive_root(text: &str) -> Option<&str> {
+    let lower = text.to_ascii_lowercase();
+    HIVE_ROOT_PREFIXES
+        .iter()
+        .find(|prefix| lower.starts_with(**prefix))
+        .map(|prefix| &text[prefix.len()..])
+}
+
 fn canonical_registry_key(key: &str) -> String {
-    key.split(['\\', '/'])
+    let mut current = key
+        .split(['\\', '/'])
         .filter(|segment| !segment.is_empty() && *segment != ".")
         .collect::<Vec<_>>()
-        .join("\\")
+        .join("\\");
+    while let Some(rest) = strip_leading_hive_root(&current) {
+        current = rest
+            .split(['\\', '/'])
+            .filter(|segment| !segment.is_empty() && *segment != ".")
+            .collect::<Vec<_>>()
+            .join("\\");
+    }
+    current
 }
 
 fn normalize_registry_key(hive: &str, key: &str) -> String {
@@ -611,6 +654,118 @@ mod tests {
         assert_eq!(
             filtered["entries"][0]["path"],
             json!("HKCU:\\Software\\Microsoft\\Notepad")
+        );
+    }
+
+    #[test]
+    fn blocks_registry_bypass_via_hive_root_prefixes() {
+        for (hive, key) in [
+            ("HKLM", "HKEY_LOCAL_MACHINE\\SAM"),
+            ("HKLM", "HKEY_LOCAL_MACHINESAM"),
+            (
+                "HKLM",
+                "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Lsa",
+            ),
+            (
+                "HKLM",
+                "HKEY_LOCAL_MACHINESYSTEM\\CurrentControlSet\\Control\\Lsa",
+            ),
+            ("HKLM", "HKEY_LOCAL_MACHINE\\HKEY_LOCAL_MACHINE\\SAM"),
+            ("HKLM", "HKEY_LOCAL_MACHINE\\HKEY_LOCAL_MACHINESAM"),
+            ("HKLM", "HKLM:\\SAM"),
+            ("HKLM", "HKEY_LOCAL_MACHINE"),
+            (
+                "HKCU",
+                "HKEY_CURRENT_USER\\Software\\Microsoft\\SystemCertificates\\My",
+            ),
+            (
+                "HKCU",
+                "HKEY_CURRENT_USERSoftware\\Microsoft\\SystemCertificates\\My",
+            ),
+            (
+                "HKCU",
+                "HKEY_CURRENT_USER\\Software\\Martin Prikryl\\WinSCP 2\\Sessions",
+            ),
+            (
+                "HKU",
+                "HKEY_USERS\\S-1-5-21-123456-789\\Software\\Microsoft\\SystemCertificates\\My",
+            ),
+        ] {
+            assert!(
+                query_script(&args(json!({"hive": hive, "key": key}))).is_err(),
+                "{hive}\\{key} bypassed blocklist"
+            );
+        }
+
+        let single = filter_reg_result(json!({
+            "path": "HKLM:\\HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Lsa",
+            "subkeys": [],
+            "values": [{"name": "Bounds", "kind": "Binary", "data": "deadbeef"}]
+        }));
+        assert_eq!(single["values"], json!([]));
+
+        let unseparated_single = filter_reg_result(json!({
+            "path": "HKLM:\\HKEY_LOCAL_MACHINESYSTEM\\CurrentControlSet\\Control\\Lsa",
+            "subkeys": [],
+            "values": [{"name": "Bounds", "kind": "Binary", "data": "deadbeef"}]
+        }));
+        assert_eq!(unseparated_single["values"], json!([]));
+
+        let script = query_script(&args(json!({
+            "hive": "HKLM",
+            "key": "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+        })))
+        .unwrap();
+        assert!(script.contains("Registry::$($hiveRoots[$hive])"));
+
+        let recursive = filter_reg_result(json!({
+            "path": "HKCU:\\HKEY_CURRENT_USER\\Software\\Microsoft",
+            "count": 2,
+            "max": 200,
+            "entries": [
+                {
+                    "path": "HKCU:\\HKEY_CURRENT_USER\\Software\\Microsoft\\SystemCertificates\\My",
+                    "subkeys": [],
+                    "values": [{"name": "Blob", "kind": "Binary", "data": "deadbeef"}]
+                },
+                {
+                    "path": "HKCU:\\Software\\Microsoft\\Notepad",
+                    "subkeys": [],
+                    "values": [{"name": "StatusBar", "kind": "DWord", "data": 1}]
+                }
+            ]
+        }));
+        assert_eq!(recursive["count"], json!(1));
+        assert_eq!(recursive["entries"].as_array().unwrap().len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn recursive_reg_query_returns_entries_on_windows_powershell() {
+        let out = reg_query(
+            Ctx::default(),
+            args(json!({
+                "hive": "HKLM",
+                "key": "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                "recursive": true,
+                "max_results": 3
+            })),
+        )
+        .await
+        .unwrap();
+        let entries = out["entries"].as_array().unwrap();
+        assert!(
+            (1..=3).contains(&entries.len()),
+            "got {} entries",
+            entries.len()
+        );
+        assert_eq!(
+            out["path"],
+            json!("HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
+        );
+        assert_eq!(
+            entries[0]["path"],
+            json!("HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
         );
     }
 }
